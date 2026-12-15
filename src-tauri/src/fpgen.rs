@@ -601,6 +601,39 @@ impl FpgenModel {
         Ok(())
     }
 
+    fn sample_from_cpt<'a>(
+        &'a self,
+        node: &'a BayesianNode,
+        sampled: &[&'a str],
+        rng: &mut impl Rng,
+    ) -> &'a str {
+        let mut assign = [""; MAX_NODES];
+        for &p_idx in &node.parent_indices {
+            assign[p_idx] = sampled[p_idx];
+        }
+        if let Some(cpt) = node.cpt_for_assignment(&assign) {
+            let r: f64 = rng.gen();
+            let mut cum = 0.0;
+            let mut picked: Option<&'a str> = None;
+            let mut first: Option<&'a str> = None;
+            for (k, v) in cpt {
+                if first.is_none() {
+                    first = Some(k.as_str());
+                }
+                let p = v.as_f64().unwrap_or(0.0);
+                cum += p;
+                if r < cum {
+                    picked = Some(k.as_str());
+                    break;
+                }
+            }
+            picked.or(first).unwrap_or_else(|| node.possible_values[0].as_str())
+        } else {
+            let pick = rng.gen_range(0..node.possible_values.len());
+            node.possible_values[pick].as_str()
+        }
+    }
+
     fn generate_consistent_sample<'a>(
         &'a self,
         initial_evidence: &HashMap<usize, HashSet<&'a str>>,
@@ -629,37 +662,12 @@ impl FpgenModel {
                     sample_from_slice(&filtered, sum, rng)
                 }
             } else if node_idx > max_initial_constrained_idx {
-                let mut assign = [""; MAX_NODES];
-                for &p_idx in &node.parent_indices {
-                    assign[p_idx] = sampled[p_idx];
-                }
-                if let Some(cpt) = node.cpt_for_assignment(&assign) {
-                    let r: f64 = rng.gen();
-                    let mut cum = 0.0;
-                    let mut picked: Option<&'a str> = None;
-                    let mut first: Option<&'a str> = None;
-                    for (k, v) in cpt {
-                        if first.is_none() {
-                            first = Some(k.as_str());
-                        }
-                        let p = v.as_f64().unwrap_or(0.0);
-                        cum += p;
-                        if r < cum {
-                            picked = Some(k.as_str());
-                            break;
-                        }
-                    }
-                    picked.or(first).unwrap_or_else(|| node.possible_values[0].as_str())
-                } else {
-                    let pick = rng.gen_range(0..node.possible_values.len());
-                    node.possible_values[pick].as_str()
-                }
+                self.sample_from_cpt(node, &sampled, rng)
             } else {
                 let dist = self.trace_raw(node_idx, &current_evidence, None);
                 let sum: f64 = dist.iter().map(|(_, p)| *p).sum();
                 if dist.is_empty() || sum <= 0.0 {
-                    let pick = rng.gen_range(0..node.possible_values.len());
-                    node.possible_values[pick].as_str()
+                    self.sample_from_cpt(node, &sampled, rng)
                 } else {
                     sample_from_slice(&dist, sum, rng)
                 }
@@ -920,6 +928,48 @@ fn insert_unflattened(root: &mut Map<String, Value>, dotted_key: &str, value: Va
     }
 }
 
+fn enforce_navigator_os_coherence(fp: &mut Value, os_short: &str, enforce_oscpu: bool) {
+    let Some(nav) = fp
+        .as_object_mut()
+        .and_then(|root| root.get_mut("navigator"))
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let expected_platform = match os_short {
+        "win" => "Win32",
+        "mac" => "MacIntel",
+        "lin" => "Linux x86_64",
+        _ => return,
+    };
+    // The upstream crowdsourced Bayesian network contains spoofed bot observations
+    // (e.g. Linux headless browsers reporting macOS/Windows User-Agents), which can
+    // cause navigator.platform / navigator.oscpu to disagree with the requested OS.
+    nav.insert("platform".into(), json!(expected_platform));
+    if enforce_oscpu {
+        let oscpu_matches = nav
+            .get("oscpu")
+            .and_then(Value::as_str)
+            .is_some_and(|raw| {
+                let lower = raw.to_ascii_lowercase();
+                match os_short {
+                    "win" => lower.contains("windows"),
+                    "mac" => lower.contains("mac"),
+                    "lin" => lower.contains("linux"),
+                    _ => true,
+                }
+            });
+        if !oscpu_matches {
+            let expected_oscpu = match os_short {
+                "win" => "Windows NT 10.0; Win64; x64",
+                "mac" => "Intel Mac OS X 10.15",
+                _ => "Linux x86_64",
+            };
+            nav.insert("oscpu".into(), json!(expected_oscpu));
+        }
+    }
+}
+
 pub fn generate_fingerprint(
     os: &str,
     screen: Option<ScreenBounds>,
@@ -969,6 +1019,7 @@ pub fn generate_fingerprint(
     };
 
     let mut fp = sampled_to_output_dict(model, &sampled)?;
+    enforce_navigator_os_coherence(&mut fp, os_short, true);
     if let Some((outer_w, outer_h)) = window {
         handle_window_size(&mut fp, outer_w, outer_h);
     }
@@ -1305,6 +1356,7 @@ pub fn generate_chrome_fingerprint(
     root.insert("webgl_props".into(), Value::Object(webgl_props));
 
     let mut fp = Value::Object(root);
+    enforce_navigator_os_coherence(&mut fp, os_short, false);
     if let Some((outer_w, outer_h)) = window {
         handle_window_size(&mut fp, outer_w, outer_h);
     }
@@ -1618,30 +1670,44 @@ mod tests {
                 min_height: Some(720),
                 max_height: Some(1600),
             };
-            let fp = generate_chrome_fingerprint(os, Some(bounds), None).unwrap();
-            let obj = fp.as_object().unwrap();
+            for _ in 0..30 {
+                let fp = generate_chrome_fingerprint(os, Some(bounds), None).unwrap();
+                let obj = fp.as_object().unwrap();
 
-            let nav = obj["navigator"].as_object().unwrap();
-            assert_eq!(nav["platform"], expected_plat);
-            let ua = nav["userAgent"].as_str().unwrap();
-            assert!(ua.contains("Chrome/") || ua.contains("AppleWebKit/"), "unexpected UA: {ua}");
+                let nav = obj["navigator"].as_object().unwrap();
+                assert_eq!(nav["platform"], expected_plat);
+                let ua = nav["userAgent"].as_str().unwrap();
+                assert!(ua.contains("Chrome/") || ua.contains("AppleWebKit/"), "unexpected UA: {ua}");
 
-            let gpu = obj["gpu"].as_object().unwrap();
-            let renderer = gpu["renderer"].as_str().unwrap();
-            assert!(!renderer.is_empty());
-            assert!(!is_software_renderer(renderer));
-            assert!(chrome_gpu_fits_os(renderer, os));
+                let gpu = obj["gpu"].as_object().unwrap();
+                let renderer = gpu["renderer"].as_str().unwrap();
+                assert!(!renderer.is_empty());
+                assert!(!is_software_renderer(renderer));
+                assert!(chrome_gpu_fits_os(renderer, os));
 
-            let mem = draw_chrome_device_memory(
-                match os {
-                    "windows" => "win",
-                    "macos" => "mac",
-                    _ => "lin",
-                },
-                nav.get("hardwareConcurrency").and_then(Value::as_i64),
-                42,
-            );
-            assert!(mem.is_some_and(|v| v > 0.0));
+                let mem = draw_chrome_device_memory(
+                    match os {
+                        "windows" => "win",
+                        "macos" => "mac",
+                        _ => "lin",
+                    },
+                    nav.get("hardwareConcurrency").and_then(Value::as_i64),
+                    42,
+                );
+                assert!(mem.is_some_and(|v| v > 0.0));
+
+                let ff_fp = generate_fingerprint(os, Some(bounds), None).unwrap();
+                let ff_nav = ff_fp["navigator"].as_object().unwrap();
+                assert_eq!(ff_nav["platform"], expected_plat);
+                if let Some(oscpu) = ff_nav.get("oscpu").and_then(Value::as_str) {
+                    let lower = oscpu.to_ascii_lowercase();
+                    match os {
+                        "windows" => assert!(lower.contains("windows"), "unexpected oscpu: {oscpu}"),
+                        "macos" => assert!(lower.contains("mac"), "unexpected oscpu: {oscpu}"),
+                        _ => assert!(lower.contains("linux"), "unexpected oscpu: {oscpu}"),
+                    }
+                }
+            }
         }
 
         // Contradictory evidence in strict mode is rejected

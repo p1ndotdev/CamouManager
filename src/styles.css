@@ -54,8 +54,8 @@ body,
 }
 
 .cm-sidebar {
-  width: 108px;
-  min-width: 108px;
+  width: 128px;
+  min-width: 128px;
   background-color: var(--bg-sidebar);
   border-right: 1px solid var(--border);
   display: flex;
@@ -211,6 +211,7 @@ body,
   display: flex;
   flex-direction: column;
   overflow: auto;
+  scrollbar-gutter: stable;
 }
 
 .cm-content-padded {
@@ -329,7 +330,7 @@ body,
 
 .cm-btn-danger {
   background-color: var(--danger-bg);
-  color: var(--accent-text);
+  color: #fff;
   border-color: var(--danger-bg);
 }
 
@@ -463,6 +464,24 @@ input[type="radio"] {
   color: var(--danger);
 }
 
+.cm-checkbox {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.cm-cell-truncate {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* VirtualTable */
 .cm-vtable {
   flex: 1;
@@ -491,6 +510,7 @@ input[type="radio"] {
   padding: 6px 10px;
   display: flex;
   align-items: center;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -501,6 +521,7 @@ input[type="radio"] {
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  scrollbar-gutter: stable;
   position: relative;
 }
 
@@ -585,6 +606,30 @@ input[type="radio"] {
   color: var(--danger);
 }
 
+.cm-engine-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 10px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cm-engine-badge--camoucat {
+  background-color: color-mix(in srgb, var(--orange) 16%, var(--bg-main));
+  color: var(--orange);
+  border: 1px solid color-mix(in srgb, var(--orange) 35%, transparent);
+}
+
+.cm-engine-badge--camouwolf {
+  background-color: color-mix(in srgb, var(--accent) 16%, var(--bg-main));
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
 /* Empty State */
 .cm-empty-state {
   flex: 1;
@@ -663,6 +708,7 @@ input[type="radio"] {
 .cm-modal-body {
   padding: 16px 20px;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   flex: 1;
 }
 
@@ -792,6 +838,7 @@ input[type="radio"] {
   border-radius: 6px;
   max-height: 180px;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   background-color: var(--bg-card);
 }
 
@@ -802,6 +849,8 @@ input[type="radio"] {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .cm-list-item:last-child {

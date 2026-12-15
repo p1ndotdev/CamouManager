@@ -3,7 +3,7 @@ use std::{path::PathBuf, sync::{Arc, atomic::Ordering}};
 use serde_json::Value;
 use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-use camoumanager::{backend::Backend, store::redact};
+use camoumanager::{backend::Backend, store::{redact, Store}};
 
 #[tauri::command]
 async fn app_request(backend: tauri::State<'_, Arc<Backend>>, app: tauri::AppHandle, method: String, params: Value) -> Result<Value, String> {
@@ -23,8 +23,10 @@ fn main() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let root = std::env::var_os("CAMOUMANAGER_HOME").map(PathBuf::from)
-                .unwrap_or(app.path().local_data_dir()?.join("CamouManagerRust"));
+            let root = std::env::var_os("CAMOUMANAGER_HOME")
+                .map(PathBuf::from)
+                .or_else(|| app.path().local_data_dir().ok().map(|p| p.join("CamouManagerRust")))
+                .unwrap_or(Store::default_root()?);
             let backend = Arc::new(Backend::open(root)?);
             backend.start_scheduler(app.handle().clone());
             app.manage(backend);

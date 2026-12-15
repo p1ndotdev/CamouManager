@@ -1,5 +1,7 @@
 export type MessageLevel = 'info' | 'warning' | 'error';
 
+export type BrowserEngine = 'camoucat' | 'camouwolf';
+
 export interface Status {
   state: 'starting' | 'running' | 'stopping' | 'stopped' | 'error';
   pid: number | null;
@@ -22,6 +24,7 @@ export interface Location {
 export interface Profile {
   id: string;
   name: string;
+  engine?: BrowserEngine;
   group: string;
   tags: string[];
   note: string;
@@ -35,7 +38,13 @@ export interface Profile {
   bookmarks: {title: string; url: string}[];
   extensions: string[];
   fingerprint?: Record<string, unknown>;
-  fingerprint_meta?: {use_preset?: boolean; generated_at?: string; screen?: string};
+  fingerprint_meta?: {
+    use_preset?: boolean;
+    generated_at?: string;
+    regenerated_at?: string;
+    duplicated_from?: string;
+    screen?: string;
+  };
   created_at: string;
   updated_at: string;
   state?: Status['state'];
@@ -72,6 +81,8 @@ export interface Proxy {
 export interface Version {
   id: string;
   name: string;
+  engine?: BrowserEngine;
+  tag?: string;
   path?: string;
   release_url?: string;
   asset_url?: string;
@@ -86,6 +97,7 @@ export interface Version {
 
 export interface Settings {
   max_running: number;
+  default_engine?: BrowserEngine;
   default_proxy_id: string;
   auto_assign_proxy: boolean;
   backup_interval_hours: number;
@@ -129,13 +141,33 @@ export interface Backup {
   warning?: string;
 }
 
+export interface BackupProfileSummary {
+  id: string;
+  name: string;
+  os?: string;
+  engine?: BrowserEngine;
+  browser_version?: string;
+  proxy_id?: string;
+  group?: string;
+  tags?: string[];
+  note?: string;
+}
+
+export interface BackupProxySummary {
+  id: string;
+  name: string;
+  server: string;
+  has_credentials?: boolean;
+  has_password?: boolean;
+}
+
 export interface BackupInspection {
   path: string;
   created_at: string;
   is_encrypted: boolean;
   profiles_count: number;
-  profiles: Profile[];
-  proxies: Proxy[];
+  profiles: BackupProfileSummary[];
+  proxies: BackupProxySummary[];
   missing_versions: string[];
   warning: string;
   compatibility_warning: string;
@@ -167,6 +199,7 @@ export interface AppSnapshot {
   fingerprint_data: FingerprintData;
   root: string;
   backup: BackupState;
+  installation?: InstallationStatus;
   app_update?: AppUpdateStatus;
 }
 
@@ -184,6 +217,7 @@ export type InstallationState =
 export interface InstallationStatus {
   version_id: string;
   name: string;
+  engine?: BrowserEngine;
   state: InstallationState;
   downloaded_bytes: number;
   total_bytes: number | null;
@@ -191,11 +225,6 @@ export interface InstallationStatus {
 }
 
 export type InstallationAction = 'pause' | 'resume' | 'cancel';
-
-export interface InstallationControlParams {
-  id: string;
-  action: InstallationAction;
-}
 
 export interface StatusEvent {
   statuses: Record<string, Status>;
@@ -224,11 +253,4 @@ export interface LogRow {
   level: string;
   profile_id: string;
   message: string;
-}
-
-export interface UpdateResult {
-  has_update: boolean;
-  latest_version: Version | null;
-  current_version: string;
-  error?: string;
 }

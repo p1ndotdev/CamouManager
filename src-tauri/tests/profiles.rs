@@ -368,3 +368,86 @@ fn distribute_proxies_rejects_unknown_profile_without_partial_writes() {
         assert_eq!(backend.profiles.get(id).unwrap()["proxy_id"], "");
     }
 }
+
+#[test]
+fn camouwolf_creation_default_engine_and_engine_switch_behavior() {
+    let root = tempfile::tempdir().unwrap();
+    let backend = Backend::open(root.path().to_owned()).unwrap();
+
+    // Create default Camoucat and check settings.default_engine inheritance
+    backend.store.save_settings(json!({"default_engine": "camouwolf"})).unwrap();
+    let wolf = backend.request("profile.create", json!({"data": {
+        "name": "DefaultWolf",
+        "os": "windows",
+        "proxy_id": "",
+        "location": {"locked": true, "country": "US", "timezone": "America/New_York", "locale": "en-US"}
+    }}), None).unwrap();
+    assert_eq!(wolf["engine"], "camouwolf");
+    assert!(wolf["fingerprint"]["navigator.userAgent"].as_str().unwrap().contains("Chrome/"));
+    assert!(wolf["fingerprint"]["canvas:farblingToken"].is_string());
+
+    // Explicit engine overrides default_engine
+    let cat = backend.request("profile.create", json!({"data": {
+        "name": "ExplicitCat",
+        "engine": "camoucat",
+        "os": "windows",
+        "proxy_id": "",
+        "browser_version": "v159.0-beta.43",
+        "location": {"locked": true, "country": "US", "timezone": "America/New_York", "locale": "en-US"}
+    }}), None).unwrap();
+    assert_eq!(cat["engine"], "camoucat");
+    assert_eq!(cat["browser_version"], "v159.0-beta.43");
+    assert!(cat["fingerprint"]["navigator.userAgent"].as_str().unwrap().contains("Firefox/"));
+
+    // Switching engine clears pinned browser_version and regenerates fingerprint for new engine
+    let cat_id = cat["id"].as_str().unwrap();
+    let switched = backend.request("profile.update", json!({
+        "id": cat_id,
+        "data": {"engine": "camouwolf"}
+    }), None).unwrap();
+    assert_eq!(switched["engine"], "camouwolf");
+    assert_eq!(switched["browser_version"], "");
+    assert!(switched["fingerprint"]["navigator.userAgent"].as_str().unwrap().contains("Chrome/"));
+    assert!(switched["fingerprint"]["canvas:farblingToken"].is_string());
+    assert!(switched["fingerprint_meta"]["regenerated_at"].is_string());
+}
+
+#[test]
+fn cross_engine_browser_version_rejected_on_update_and_set_many() {
+    let root = tempfile::tempdir().unwrap();
+    let backend = Backend::open(root.path().to_owned()).unwrap();
+
+    let wolf = backend.request("profile.create", json!({"data": {
+        "name": "WolfOnly",
+        "engine": "camouwolf",
+        "os": "windows",
+        "proxy_id": "",
+        "location": {"locked": true}
+    }}), None).unwrap();
+    let wolf_id = wolf["id"].as_str().unwrap();
+
+    let cat = create(&backend, "CatOnly");
+    let cat_id = cat["id"].as_str().unwrap();
+
+    // Camouwolf cannot use Camoucat version
+    assert!(backend.request("profile.update", json!({
+        "id": wolf_id,
+        "data": {"browser_version": "v159.0-beta.43"}
+    }), None).is_err());
+
+    // Camoucat cannot use Camouwolf version
+    assert!(backend.request("profile.set_version", json!({
+        "ids": [cat_id],
+        "browser_version": "camouwolf-v135.0.7049.115"
+    }), None).is_err());
+    assert_eq!(backend.profiles.get(cat_id).unwrap()["browser_version"], "");
+
+    // Valid Camouwolf version succeeds
+    backend.request("profile.set_version", json!({
+        "ids": [wolf_id],
+        "browser_version": "camouwolf-v135.0.7049.115"
+    }), None).unwrap();
+    let updated = backend.profiles.get(wolf_id).unwrap();
+    assert_eq!(updated["browser_version"], "camouwolf-v135.0.7049.115");
+    assert!(updated["fingerprint"]["navigator.userAgent"].as_str().unwrap().contains("Chrome/135.0.0.0"));
+}

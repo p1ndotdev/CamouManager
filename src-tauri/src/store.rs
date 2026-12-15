@@ -57,6 +57,7 @@ impl Store {
         for directory in [&profiles_dir, &versions_dir, &backups_dir] { crate::files::reject_link(directory)?; fs::create_dir_all(directory)?; }
         crate::files::reject_link(&root.join("state.sqlite3"))?;
         crate::backups::cleanup_legacy_residues(&root)?;
+        cleanup_orphaned_staging(&root);
         let db = Connection::open(root.join("state.sqlite3"))?;
         db.busy_timeout(std::time::Duration::from_secs(30))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
@@ -121,7 +122,7 @@ impl Store {
     }
     pub fn settings(&self) -> Result<Value> {
         let raw: Option<String> = self.db.lock().query_row("SELECT payload FROM settings WHERE id=1", [], |row| row.get(0)).optional()?;
-        let mut defaults = json!({"max_running":4,"default_proxy_id":"","auto_assign_proxy":false,"backup_interval_hours":0,"backup_retention":10,"auto_check_updates":true,"update_check_hours":24,"auto_download_updates":false,"auto_update_app":false,"last_scheduled_backup_at":"","last_update_check_at":"","default_startup_url":"https://duckduckgo.com","default_search_engine":"DuckDuckGo","proxy_config_sha256":""});
+        let mut defaults = json!({"max_running":4,"default_engine":"camoucat","default_proxy_id":"","auto_assign_proxy":false,"backup_interval_hours":0,"backup_retention":10,"auto_check_updates":true,"update_check_hours":24,"auto_download_updates":false,"auto_update_app":false,"last_scheduled_backup_at":"","last_update_check_at":"","default_startup_url":"https://duckduckgo.com","default_search_engine":"DuckDuckGo","proxy_config_sha256":""});
         if let Some(raw) = raw {
             let saved: Map<String, Value> = serde_json::from_str(&raw)?;
             defaults.as_object_mut().expect("object defaults").extend(saved);
@@ -145,11 +146,24 @@ impl Store {
         for key in ["auto_assign_proxy", "auto_check_updates", "auto_download_updates", "auto_update_app"] {
             if !target[key].is_boolean() { bail!("{key} phải là boolean"); }
         }
-        for key in ["default_proxy_id", "last_scheduled_backup_at", "last_update_check_at", "default_startup_url", "default_search_engine", "proxy_config_sha256"] {
+        for key in ["default_engine", "default_proxy_id", "last_scheduled_backup_at", "last_update_check_at", "default_startup_url", "default_search_engine", "proxy_config_sha256"] {
             if !target[key].is_string() { bail!("{key} phải là chuỗi"); }
         }
-        let proxy_id = string(&settings, "default_proxy_id");
-        if !proxy_id.is_empty() && self.get("proxies", proxy_id)?.is_none() { bail!("Proxy mặc định không tồn tại"); }
+        let default_engine_raw = target
+            .get("default_engine")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let engine = crate::engine::normalize_engine(&default_engine_raw)?;
+        target.insert("default_engine".into(), json!(engine));
+        let proxy_id = target
+            .get("default_proxy_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if !proxy_id.is_empty() && self.get("proxies", &proxy_id)?.is_none() {
+            bail!("Proxy mặc định không tồn tại");
+        }
         self.db.lock().execute("INSERT INTO settings(id,payload) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload", [serde_json::to_string(&settings)?])?;
         Ok(settings)
     }
@@ -166,7 +180,7 @@ impl Store {
             for proxy in proxies {
                 for key in ["password", "username"] {
                     let secret = string(&proxy, key);
-                    if !secret.is_empty() { clean = clean.replace(secret, "***"); }
+                    if secret.len() >= 4 { clean = clean.replace(secret, "***"); }
                 }
             }
         }
@@ -176,7 +190,9 @@ impl Store {
         let clean = self.redact_text(message);
         let db = self.db.lock();
         db.execute("INSERT INTO logs(time,level,message,profile_id) VALUES(?,?,?,?)", params![utcnow(), level.to_ascii_uppercase(), clean, profile_id])?;
-        db.execute("DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT 5000)", [])?;
+        if db.last_insert_rowid() % 100 == 0 {
+            db.execute("DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT 5000)", [])?;
+        }
         Ok(())
     }
     pub fn logs(&self) -> Result<Vec<Value>> {
@@ -193,6 +209,55 @@ impl Store {
         }
         output.flush()?;
         Ok(())
+    }
+}
+
+fn cleanup_orphaned_staging(root: &Path) {
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with("_restore_stage_") {
+                let p = entry.path();
+                if crate::files::reject_link(&p).is_ok() {
+                    let _ = fs::remove_dir_all(&p);
+                }
+            }
+        }
+    }
+    let versions_dir = root.join("versions");
+    if let Ok(entries) = fs::read_dir(&versions_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with(".staging_")
+                || name_str.starts_with(".norm_")
+                || name_str.starts_with(".dl_")
+                || name_str.starts_with(".old_")
+            {
+                let p = entry.path();
+                if crate::files::reject_link(&p).is_ok() {
+                    if p.is_dir() {
+                        let _ = fs::remove_dir_all(&p);
+                    } else {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+    }
+    let backups_dir = root.join("backups");
+    if let Ok(entries) = fs::read_dir(&backups_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.ends_with(".part") {
+                let p = entry.path();
+                if crate::files::reject_link(&p).is_ok() && p.is_file() {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
     }
 }
 

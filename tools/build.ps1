@@ -8,10 +8,22 @@ $VcVars = Join-Path $VisualStudio 'VC\Auxiliary\Build\vcvars64.bat'
 Push-Location $Root
 try {
     $Version = (Get-Content 'src-tauri\tauri.conf.json' -Raw | ConvertFrom-Json).version
+    $PackageVersion = (Get-Content 'package.json' -Raw | ConvertFrom-Json).version
+    $Cargo = Get-Content 'src-tauri\Cargo.toml' -Raw
+    $CargoVersion = [regex]::Match($Cargo, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+    if ($Version -ne $PackageVersion -or $Version -ne $CargoVersion) {
+        throw 'Versions in package.json, src-tauri/Cargo.toml, and src-tauri/tauri.conf.json must match.'
+    }
+    if (Test-Path 'dist') {
+        Get-ChildItem 'dist' -File | Where-Object {
+            $_.Name -like 'CamouManager-Setup-*.exe' -or $_.Name -like 'CamouManager-Portable-*.zip' -or $_.Name -eq 'SHA256SUMS.txt'
+        } | Remove-Item -Force
+    }
     & npm.cmd ci
     if ($LASTEXITCODE -ne 0) { throw 'Frontend dependency sync failed.' }
     & cmd.exe /d /c "`"$VcVars`" && npm.cmd run desktop:build"
     if ($LASTEXITCODE -ne 0) { throw 'Tauri build failed.' }
+    New-Item -ItemType Directory -Force (Join-Path $Root 'dist') | Out-Null
     $Installer = Get-Item "src-tauri\target\release\bundle\nsis\CamouManager_${Version}_x64-setup.exe"
     $Setup = Join-Path $Root "dist\CamouManager-Setup-$Version.exe"
     Copy-Item $Installer.FullName $Setup -Force

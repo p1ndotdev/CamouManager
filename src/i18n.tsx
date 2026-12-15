@@ -35,9 +35,14 @@ export function LocaleProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     document.documentElement.lang = language;
+    const title = t(
+      'CamouManager - Quản lý trình duyệt Camoucat & Camouwolf',
+      'CamouManager - Camoucat & Camouwolf Browser Manager'
+    );
+    document.title = title;
     if (isTauri()) {
       request('app.language', { language }).catch(error => console.error('Could not update the native interface language.', error));
-      getCurrentWindow().setTitle(t('CamouManager - Quản lý trình duyệt Camoufox', 'CamouManager - Camoufox Browser Manager'))
+      getCurrentWindow().setTitle(title)
         .catch(error => console.error('Could not update the window title.', error));
     }
   }, [language, t]);

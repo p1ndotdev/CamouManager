@@ -15,9 +15,12 @@ import type {
   AppSnapshot,
   AppUpdateStatus,
   BackupState,
+  FingerprintData,
+  InstallationStatus,
   MessageLevel,
   Profile,
   Proxy,
+  Settings as AppSettings,
   Status,
   StatusEvent,
   Version,
@@ -38,12 +41,26 @@ function isSameProfileData(a: Profile, b: Profile): boolean {
     a.id !== b.id ||
     a.updated_at !== b.updated_at ||
     a.name !== b.name ||
+    (a.engine || 'camoucat') !== (b.engine || 'camoucat') ||
     a.group !== b.group ||
     a.note !== b.note ||
     a.os !== b.os ||
     a.browser_version !== b.browser_version ||
+    a.search_engine !== b.search_engine ||
     a.proxy_id !== b.proxy_id ||
-    a.proxy_name !== b.proxy_name
+    a.proxy_name !== b.proxy_name ||
+    a.location?.ip !== b.location?.ip ||
+    a.location?.country !== b.location?.country ||
+    a.location?.timezone !== b.location?.timezone ||
+    a.location?.locale !== b.location?.locale ||
+    a.location?.latitude !== b.location?.latitude ||
+    a.location?.longitude !== b.location?.longitude ||
+    Boolean(a.location?.locked) !== Boolean(b.location?.locked) ||
+    Boolean(a.fingerprint_meta?.use_preset) !== Boolean(b.fingerprint_meta?.use_preset) ||
+    a.fingerprint_meta?.screen !== b.fingerprint_meta?.screen ||
+    a.fingerprint_meta?.generated_at !== b.fingerprint_meta?.generated_at ||
+    a.fingerprint_meta?.regenerated_at !== b.fingerprint_meta?.regenerated_at ||
+    a.fingerprint_meta?.duplicated_from !== b.fingerprint_meta?.duplicated_from
   ) {
     return false;
   }
@@ -75,11 +92,13 @@ function isSameProxyData(a: Proxy, b: Proxy): boolean {
     a.name === b.name &&
     a.server === b.server &&
     a.enabled === b.enabled &&
+    a.username === b.username &&
     a.has_password === b.has_password &&
     a.has_credentials === b.has_credentials &&
     a.last_check?.checked_at === b.last_check?.checked_at &&
     a.last_check?.ok === b.last_check?.ok &&
     a.last_check?.ip === b.last_check?.ip &&
+    a.last_check?.country === b.last_check?.country &&
     a.last_check?.latency_ms === b.last_check?.latency_ms &&
     a.last_check?.error === b.last_check?.error
   );
@@ -89,14 +108,83 @@ function isSameVersionData(a: Version, b: Version): boolean {
   return (
     a.id === b.id &&
     a.name === b.name &&
+    a.engine === b.engine &&
+    a.tag === b.tag &&
     a.path === b.path &&
     a.installed_at === b.installed_at &&
     a.status === b.status
   );
 }
 
+function isSameBackupState(a: BackupState, b: BackupState): boolean {
+  return (
+    a.state === b.state &&
+    a.message === b.message &&
+    a.last_at === b.last_at &&
+    a.progress?.active === b.progress?.active &&
+    a.progress?.current === b.progress?.current &&
+    a.progress?.total === b.progress?.total &&
+    a.progress?.percent === b.progress?.percent &&
+    a.progress?.profile_name === b.progress?.profile_name &&
+    a.progress?.phase === b.progress?.phase
+  );
+}
+
+function isSameAppUpdate(a: AppUpdateStatus | null | undefined, b: AppUpdateStatus | null | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.current_version === b.current_version &&
+    a.latest_version === b.latest_version &&
+    a.state === b.state &&
+    a.error === b.error
+  );
+}
+
+function isSameInstallationStatus(
+  a: InstallationStatus | null | undefined,
+  b: InstallationStatus | null | undefined
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.version_id === b.version_id &&
+    a.name === b.name &&
+    a.engine === b.engine &&
+    a.state === b.state &&
+    a.downloaded_bytes === b.downloaded_bytes &&
+    a.total_bytes === b.total_bytes &&
+    a.error === b.error
+  );
+}
+
+function isSameSettingsData(a: AppSettings, b: AppSettings): boolean {
+  if (a === b) return true;
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const k of aKeys) {
+    if (a[k] !== b[k]) return false;
+  }
+  return true;
+}
+
+function isSameFingerprintData(a: FingerprintData, b: FingerprintData): boolean {
+  if (a === b) return true;
+  if (a.updated_at !== b.updated_at || a.snapshot !== b.snapshot || a.source !== b.source) return false;
+  const af = a.files || [];
+  const bf = b.files || [];
+  if (af.length !== bf.length) return false;
+  for (let i = 0; i < af.length; i++) {
+    if (af[i].name !== bf[i].name || af[i].count !== bf[i].count) return false;
+  }
+  return true;
+}
+
 export default function App() {
   const { t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const [activeSection, setActiveSection] = useState<Section>('profiles');
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
   const [statuses, setStatuses] = useState<Record<string, Status>>({});
@@ -108,11 +196,13 @@ export default function App() {
   });
   const [busyCount, setBusyCount] = useState(0);
   const [appUpdate, setAppUpdate] = useState<AppUpdateStatus | null>(null);
+  const [installation, setInstallation] = useState<InstallationStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [notice, setNotice] = useState<NoticeItem | null>(null);
 
   const statusesRef = useRef<Record<string, Status>>({});
+  const dismissedInstallKeyRef = useRef<string | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const refreshInFlightRef = useRef<Promise<void> | null>(null);
   const refreshQueuedRef = useRef(false);
@@ -163,6 +253,48 @@ export default function App() {
     }
   }, []);
 
+  const applyInstallation = useCallback((incoming?: InstallationStatus | null) => {
+    if (!incoming) return;
+    const key = `${incoming.version_id}:${incoming.state}`;
+    const isTerminal =
+      incoming.state === 'completed' ||
+      incoming.state === 'cancelled' ||
+      incoming.state === 'error';
+    if (isTerminal && dismissedInstallKeyRef.current === key) {
+      return;
+    }
+    if (!isTerminal && incoming.state !== 'idle') {
+      dismissedInstallKeyRef.current = null;
+    }
+    setInstallation((prev) => {
+      if (
+        incoming.state === 'idle' &&
+        prev &&
+        (prev.state === 'completed' || prev.state === 'cancelled' || prev.state === 'error')
+      ) {
+        return prev;
+      }
+      return isSameInstallationStatus(prev, incoming) ? prev : incoming;
+    });
+  }, []);
+
+  const handleSetInstallation = useCallback(
+    (updater: React.SetStateAction<InstallationStatus | null>) => {
+      dismissedInstallKeyRef.current = null;
+      setInstallation(updater);
+    },
+    []
+  );
+
+  const handleClearInstallation = useCallback(() => {
+    setInstallation((prev) => {
+      if (prev) {
+        dismissedInstallKeyRef.current = `${prev.version_id}:${prev.state}`;
+      }
+      return null;
+    });
+  }, []);
+
   const applyStatusEvent = useCallback(
     (evt: StatusEvent) => {
       if (evt.statuses) {
@@ -175,34 +307,18 @@ export default function App() {
         setBusyCount((prev) => (prev === evt.busy ? prev : evt.busy));
       }
       if (evt.backup) {
-        setBackupState((prev) => {
-          if (
-            prev.state === evt.backup.state &&
-            prev.message === evt.backup.message &&
-            prev.last_at === evt.backup.last_at &&
-            prev.progress?.active === evt.backup.progress?.active &&
-            prev.progress?.current === evt.backup.progress?.current &&
-            prev.progress?.total === evt.backup.progress?.total &&
-            prev.progress?.profile_name === evt.backup.progress?.profile_name &&
-            prev.progress?.phase === evt.backup.progress?.phase
-          ) {
-            return prev;
-          }
-          return evt.backup;
-        });
+        setBackupState((prev) => (isSameBackupState(prev, evt.backup) ? prev : evt.backup));
+      }
+      if (evt.installation) {
+        applyInstallation(evt.installation);
       }
       if (evt.app_update) {
         setAppUpdate((prev) =>
-          prev &&
-          prev.state === evt.app_update?.state &&
-          prev.latest_version === evt.app_update?.latest_version &&
-          prev.error === evt.app_update?.error
-            ? prev
-            : evt.app_update || null
+          isSameAppUpdate(prev, evt.app_update) ? prev : evt.app_update || null
         );
       }
     },
-    [applyStatuses]
+    [applyInstallation, applyStatuses]
   );
 
   const refreshSnapshot = useCallback(async (): Promise<void> => {
@@ -226,25 +342,26 @@ export default function App() {
             cpu_percent: p.cpu_percent ?? 0,
             memory_mb: p.memory_mb ?? 0,
             error: p.error ?? '',
-            egress_ip: p.location.ip,
+            egress_ip: p.location?.ip,
           };
           snapStatuses[p.id] = st;
-          if (st.state === 'running') running += 1;
+          if (st.state === 'running' || st.state === 'starting' || st.state === 'stopping') {
+            running += 1;
+          }
         }
         applyStatuses(snapStatuses);
-        setRunningCount(running);
+        setRunningCount((prev) => (prev === running ? prev : running));
 
         if (next.backup) {
-          setBackupState((prev) =>
-            prev.state === next.backup.state &&
-            prev.message === next.backup.message &&
-            prev.last_at === next.backup.last_at
-              ? prev
-              : next.backup
-          );
+          setBackupState((prev) => (isSameBackupState(prev, next.backup) ? prev : next.backup));
+        }
+        if (next.installation) {
+          applyInstallation(next.installation);
         }
         if (next.app_update) {
-          setAppUpdate(next.app_update);
+          setAppUpdate((prev) =>
+            isSameAppUpdate(prev, next.app_update) ? prev : next.app_update || null
+          );
         }
 
         // Reconcile snapshot reusing unchanged object references to prevent render churn
@@ -290,17 +407,42 @@ export default function App() {
             return nv;
           });
 
+          const settingsSame = isSameSettingsData(prev.settings, next.settings);
+          const fpSame = isSameFingerprintData(prev.fingerprint_data, next.fingerprint_data);
+          const backupSame = isSameBackupState(prev.backup, next.backup);
+          const appUpdateSame = isSameAppUpdate(prev.app_update, next.app_update);
+          const instSame = isSameInstallationStatus(prev.installation, next.installation);
+
+          if (
+            profilesSame &&
+            proxiesSame &&
+            versionsSame &&
+            settingsSame &&
+            fpSame &&
+            backupSame &&
+            appUpdateSame &&
+            instSame &&
+            prev.root === next.root
+          ) {
+            return prev;
+          }
+
           return {
             ...next,
             profiles: profilesSame ? prev.profiles : mergedProfiles,
             proxies: proxiesSame ? prev.proxies : mergedProxies,
             versions: versionsSame ? prev.versions : mergedVersions,
+            settings: settingsSame ? prev.settings : next.settings,
+            fingerprint_data: fpSame ? prev.fingerprint_data : next.fingerprint_data,
+            backup: backupSame ? prev.backup : next.backup,
+            app_update: appUpdateSame ? prev.app_update : next.app_update,
+            installation: instSame ? prev.installation : next.installation,
           };
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         setLoadError(msg);
-        showMessage(`${t('Không thể tải dữ liệu: ', 'Failed to load data: ')}${msg}`, 'error');
+        showMessage(`${tRef.current('Không thể tải dữ liệu: ', 'Failed to load data: ')}${msg}`, 'error');
       } finally {
         setLoading(false);
         refreshInFlightRef.current = null;
@@ -313,7 +455,7 @@ export default function App() {
 
     refreshInFlightRef.current = run;
     return run;
-  }, [applyStatuses, showMessage, t]);
+  }, [applyInstallation, applyStatuses, showMessage]);
 
   useEffect(() => {
     let disposed = false;
@@ -329,7 +471,12 @@ export default function App() {
           }
         })
         .catch((error) => {
-          if (!disposed) showMessage(`${t('Không nhận được cập nhật từ backend: ', 'Could not receive updates from backend: ')}${String(error)}`, 'error');
+          if (!disposed) {
+            showMessage(
+              `${tRef.current('Không nhận được cập nhật từ backend: ', 'Could not receive updates from backend: ')}${String(error)}`,
+              'error'
+            );
+          }
         });
     };
 
@@ -374,13 +521,27 @@ export default function App() {
 
   const effectiveSnapshot = useMemo<AppSnapshot | null>(() => {
     if (!snapshot) return null;
-    if (snapshot.backup === backupState && snapshot.app_update === (appUpdate || undefined)) return snapshot;
+    const nextAppUpdate = appUpdate || snapshot.app_update;
+    const nextInstallation =
+      installation !== null
+        ? installation
+        : dismissedInstallKeyRef.current
+          ? undefined
+          : snapshot.installation;
+    if (
+      snapshot.backup === backupState &&
+      snapshot.app_update === nextAppUpdate &&
+      snapshot.installation === nextInstallation
+    ) {
+      return snapshot;
+    }
     return {
       ...snapshot,
       backup: backupState,
-      app_update: appUpdate || snapshot.app_update,
+      app_update: nextAppUpdate,
+      installation: nextInstallation,
     };
-  }, [snapshot, backupState, appUpdate]);
+  }, [snapshot, backupState, appUpdate, installation]);
 
   return (
     <div className="cm-app">
@@ -485,6 +646,9 @@ export default function App() {
         ) : (
           <Settings
             snapshot={effectiveSnapshot}
+            installation={installation}
+            onSetInstallation={handleSetInstallation}
+            onClearInstallation={handleClearInstallation}
             onRefresh={refreshSnapshot}
             onMessage={showMessage}
           />

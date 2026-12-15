@@ -1,8 +1,21 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { openPath, request } from './api';
 import { Button, Field, GroupSelector, Modal, TagsSelector } from './components';
 import { useI18n } from './i18n';
-import type { AppSnapshot, Location, MessageLevel, Profile, ProxyCheck } from './types';
+import type {
+  AppSnapshot,
+  BrowserEngine,
+  Location,
+  MessageLevel,
+  Profile,
+  ProxyCheck,
+} from './types';
+import {
+  engineLabel,
+  extractGroupsAndTags,
+  formatVersionLabel,
+  maskServerString,
+} from './utils';
 
 export interface ProfileEditorProps {
   open?: boolean;
@@ -25,12 +38,15 @@ export default function ProfileEditor({
   onMessage,
 }: ProfileEditorProps) {
   const { t, locale } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const [activeTab, setActiveTab] = useState<EditorTab>('general');
   const [savedProfile, setSavedProfile] = useState<Profile | null>(profile);
   const [loadingFull, setLoadingFull] = useState(false);
 
   // Tab 1: General
   const [name, setName] = useState('');
+  const [engine, setEngine] = useState<BrowserEngine>(snapshot.settings?.default_engine || 'camoucat');
   const [group, setGroup] = useState('');
   const [tagsText, setTagsText] = useState('');
   const [os, setOs] = useState('windows');
@@ -40,28 +56,11 @@ export default function ProfileEditor({
   const [note, setNote] = useState('');
   const [searchEngine, setSearchEngine] = useState('');
   const [versionNotice, setVersionNotice] = useState(false);
-  const [presetNotice, setPresetNotice] = useState(false);
 
-
-  const availableGroups = useMemo(() => {
-    const set = new Set<string>();
-    for (const p of snapshot.profiles) {
-      const g = (p.group || '').trim();
-      if (g) set.add(g);
-    }
-    return Array.from(set).sort((a, b) => a.localeCompare(b, locale));
-  }, [snapshot.profiles, locale]);
-
-  const availableTags = useMemo(() => {
-    const set = new Set<string>();
-    for (const p of snapshot.profiles) {
-      for (const tag of p.tags || []) {
-        const clean = tag.trim();
-        if (clean) set.add(clean);
-      }
-    }
-    return Array.from(set).sort((a, b) => a.localeCompare(b, locale));
-  }, [snapshot.profiles, locale]);
+  const { groups: availableGroups, tags: availableTags } = useMemo(
+    () => extractGroupsAndTags(snapshot.profiles, locale),
+    [snapshot.profiles, locale]
+  );
   // Tab 2: Proxy & Network
   const [proxyMode, setProxyMode] = useState<ProxyMode>('default');
   const [selectedProxyId, setSelectedProxyId] = useState('');
@@ -87,6 +86,8 @@ export default function ProfileEditor({
 
   // Tab 5: Extensions
   const [extensions, setExtensions] = useState<string[]>([]);
+  const extensionsRef = useRef<string[]>(extensions);
+  extensionsRef.current = extensions;
   const [busyExt, setBusyExt] = useState(false);
 
   const [saving, setSaving] = useState(false);
@@ -94,6 +95,7 @@ export default function ProfileEditor({
   const populateFromProfile = (p: Profile) => {
     setSavedProfile(p);
     setName(p.name || '');
+    setEngine(p.engine || 'camoucat');
     setGroup(p.group || '');
     setTagsText((p.tags || []).join(', '));
     setOs(p.os || 'windows');
@@ -103,7 +105,6 @@ export default function ProfileEditor({
     setNote(p.note || '');
     setSearchEngine(p.search_engine || '');
     setVersionNotice(false);
-    setPresetNotice(false);
 
     if (p.proxy_id) {
       setProxyMode('specific');
@@ -128,15 +129,22 @@ export default function ProfileEditor({
     setBookmarks((p.bookmarks || []).map((b) => ({ title: b.title || '', url: b.url || '' })));
     setNewBmTitle('');
     setNewBmUrl('');
-    setExtensions([...(p.extensions || [])]);
+    const nextExts = [...(p.extensions || [])];
+    extensionsRef.current = nextExts;
+    setExtensions(nextExts);
   };
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setLoadingFull(false);
+      return;
+    }
     setActiveTab('general');
     if (!profile) {
+      setLoadingFull(false);
       setSavedProfile(null);
       setName('');
+      setEngine(snapshot.settings?.default_engine || 'camoucat');
       setGroup('');
       setTagsText('');
       setOs('windows');
@@ -146,7 +154,6 @@ export default function ProfileEditor({
       setNote('');
       setSearchEngine('');
       setVersionNotice(false);
-      setPresetNotice(false);
       setProxyMode('default');
       setSelectedProxyId(snapshot.proxies[0]?.id || '');
       setProxyTestResult(null);
@@ -162,6 +169,7 @@ export default function ProfileEditor({
       setBookmarks([]);
       setNewBmTitle('');
       setNewBmUrl('');
+      extensionsRef.current = [];
       setExtensions([]);
       return;
     }
@@ -177,7 +185,10 @@ export default function ProfileEditor({
       })
       .catch((err) => {
         if (!cancelled) {
-          onMessage(`${t('Không thể tải chi tiết profile: ', 'Failed to load profile details: ')}${err instanceof Error ? err.message : String(err)}`, 'error');
+          onMessage(
+            `${tRef.current('Không thể tải chi tiết profile: ', 'Failed to load profile details: ')}${err instanceof Error ? err.message : String(err)}`,
+            'error'
+          );
         }
       })
       .finally(() => {
@@ -187,11 +198,28 @@ export default function ProfileEditor({
     return () => {
       cancelled = true;
     };
-  }, [open, profile?.id, t]);
+  }, [open, profile?.id]);
+
+  const matchingVersions = useMemo(
+    () => snapshot.versions.filter((v) => (v.engine || 'camoucat') === engine),
+    [snapshot.versions, engine]
+  );
+
+  const hasMissingPinnedVersion = Boolean(
+    browserVersion && !matchingVersions.some((v) => v.id === browserVersion)
+  );
 
   if (!open) return null;
 
   const isEdit = Boolean(savedProfile?.id);
+  const fingerprintChanged = Boolean(
+    isEdit &&
+      savedProfile &&
+      (engine !== (savedProfile.engine || 'camoucat') ||
+        os !== (savedProfile.os || 'windows') ||
+        screenResolution !== (savedProfile.fingerprint_meta?.screen || '') ||
+        usePreset !== Boolean(savedProfile.fingerprint_meta?.use_preset))
+  );
 
   const resolveLeastUsedProxyId = (): string => {
     const enabledProxies = snapshot.proxies.filter((px) => px.enabled !== false);
@@ -229,12 +257,8 @@ export default function ProfileEditor({
       proxy.last_check.country.trim().toUpperCase() !== locCountry.trim().toUpperCase()
   );
 
-  const handleSyncProxyWithLocation = () => {
-    if (!proxy?.last_check?.country) return;
-    setLocCountry(proxy.last_check.country.toUpperCase());
-    if (proxy.last_check.ip) {
-      setLocIp(proxy.last_check.ip);
-    }
+  const handleSyncProxyWithLocation = async () => {
+    await handleDetectLocation();
   };
 
   const renderProxyMismatchWarning = () => {
@@ -257,7 +281,7 @@ export default function ProfileEditor({
             `⚠️ Proxy country (${proxy.last_check.country.toUpperCase()}) differs from profile location (${locCountry.toUpperCase()}).`
           )}
         </span>
-        <Button variant="secondary" size="sm" onClick={handleSyncProxyWithLocation}>
+        <Button variant="secondary" size="sm" loading={detectingLoc} disabled={detectingLoc} onClick={handleSyncProxyWithLocation}>
           {t('Đồng bộ theo Proxy', 'Sync with Proxy')}
         </Button>
       </div>
@@ -327,13 +351,13 @@ export default function ProfileEditor({
 
     const payload: Record<string, unknown> = {
       name: cleanName,
+      engine,
       group: group.trim(),
       tags,
       note: note.trim(),
       os,
       browser_version: browserVersion,
       search_engine: searchEngine.trim(),
-      proxy_id: proxyParam,
       location: {
         ip: locIp.trim(),
         country: locCountry.trim(),
@@ -345,14 +369,20 @@ export default function ProfileEditor({
       },
       startup_urls: pendingStartupUrls,
       bookmarks: pendingBookmarks,
-      extensions,
+      extensions: extensionsRef.current,
       fingerprint_meta: meta,
     };
+
+    // When creating a new profile in 'default' mode, omit proxy_id so backend auto_assign_proxy / default_proxy_id runs.
+    if (isEdit || proxyMode !== 'default') {
+      payload.proxy_id = proxyParam;
+    }
 
     return payload;
   };
 
   const persistProfile = async (closeAfterSave: boolean): Promise<Profile | null> => {
+    if (loadingFull || saving) return null;
     const payload = buildPayload();
     if (!payload) return null;
 
@@ -446,14 +476,29 @@ export default function ProfileEditor({
     }
   };
   const handleImportExtension = async (directory: boolean) => {
-    const path = await openPath(
-      directory
-        ? { directory: true }
-        : {
-            directory: false,
-            filters: [{ name: t('Tệp nén tiện ích', 'Extension Archive'), extensions: ['xpi', 'zip'] }],
-          }
-    );
+    if (busyExt || saving || loadingFull) return;
+    let path: string | null = null;
+    try {
+      path = await openPath(
+        directory
+          ? { directory: true }
+          : {
+              directory: false,
+              filters: [
+                {
+                  name: t('Tệp nén tiện ích', 'Extension Archive'),
+                  extensions: engine === 'camouwolf' ? ['zip'] : ['xpi', 'zip'],
+                },
+              ],
+            }
+      );
+    } catch (err) {
+      onMessage(
+        `${t('Lỗi chọn tiện ích: ', 'Failed to select extension: ')}${err instanceof Error ? err.message : String(err)}`,
+        'error'
+      );
+      return;
+    }
     if (!path) return;
 
     // Save profile before importing extension so unsaved changes are never dropped and profile ID exists.
@@ -466,18 +511,29 @@ export default function ProfileEditor({
         id: current.id,
         path,
       });
-      setExtensions((prev) => (prev.includes(extName) ? prev : [...prev, extName]));
-      await onSaved({ ...current, extensions: current.extensions.includes(extName) ? current.extensions : [...current.extensions, extName] });
+      const baseList = extensionsRef.current.length > 0 ? extensionsRef.current : current.extensions || [];
+      const nextExts = baseList.includes(extName) ? baseList : [...baseList, extName];
+      extensionsRef.current = nextExts;
+      setExtensions(nextExts);
+      const updatedProfile = { ...current, extensions: nextExts };
+      setSavedProfile(updatedProfile);
+      await onSaved(updatedProfile);
       onMessage(`${t('Đã thêm tiện ích: ', 'Added extension: ')}${extName}`, 'info');
     } catch (err) {
-      onMessage(`${t('Lỗi thêm tiện ích: ', 'Failed to add extension: ')}${err instanceof Error ? err.message : String(err)}`, 'error');
+      onMessage(
+        `${t('Lỗi thêm tiện ích: ', 'Failed to add extension: ')}${err instanceof Error ? err.message : String(err)}`,
+        'error'
+      );
     } finally {
       setBusyExt(false);
     }
   };
   const handleRemoveExtension = async (extName: string) => {
+    if (busyExt || saving || loadingFull) return;
     if (!savedProfile?.id) {
-      setExtensions((prev) => prev.filter((e) => e !== extName));
+      const next = extensionsRef.current.filter((e) => e !== extName);
+      extensionsRef.current = next;
+      setExtensions(next);
       return;
     }
     setBusyExt(true);
@@ -486,12 +542,18 @@ export default function ProfileEditor({
         id: savedProfile.id,
         name: extName,
       });
-      const next = extensions.filter((e) => e !== extName);
+      const next = extensionsRef.current.filter((e) => e !== extName);
+      extensionsRef.current = next;
       setExtensions(next);
-      await onSaved({ ...savedProfile, extensions: next });
+      const updatedProfile = { ...savedProfile, extensions: next };
+      setSavedProfile(updatedProfile);
+      await onSaved(updatedProfile);
       onMessage(`${t('Đã xóa tiện ích: ', 'Removed extension: ')}${extName}`, 'info');
     } catch (err) {
-      onMessage(`${t('Lỗi xóa tiện ích: ', 'Failed to remove extension: ')}${err instanceof Error ? err.message : String(err)}`, 'error');
+      onMessage(
+        `${t('Lỗi xóa tiện ích: ', 'Failed to remove extension: ')}${err instanceof Error ? err.message : String(err)}`,
+        'error'
+      );
     } finally {
       setBusyExt(false);
     }
@@ -500,16 +562,21 @@ export default function ProfileEditor({
   return (
     <Modal
       open={open}
-      busy={saving || busyExt}
+      busy={saving || busyExt || loadingFull}
       title={isEdit ? `${t('Chỉnh sửa Profile: ', 'Edit Profile: ')}${savedProfile?.name || ''}` : t('Tạo Profile Mới', 'Create New Profile')}
       onClose={onClose}
       width={720}
       footer={
         <>
-          <Button variant="secondary" onClick={onClose} disabled={saving || busyExt}>
+          <Button variant="secondary" onClick={onClose} disabled={saving || busyExt || loadingFull}>
             {t('Hủy bỏ', 'Cancel')}
           </Button>
-          <Button variant="primary" onClick={() => persistProfile(true)} loading={saving}>
+          <Button
+            variant="primary"
+            onClick={() => void persistProfile(true)}
+            loading={saving}
+            disabled={saving || busyExt || loadingFull}
+          >
             {saving ? t('Đang lưu profile...', 'Saving profile...') : t('Lưu profile', 'Save profile')}
           </Button>
         </>
@@ -603,6 +670,21 @@ export default function ProfileEditor({
           </div>
 
           <div className="cm-grid-2">
+            <Field label={t('Engine trình duyệt:', 'Browser Engine:')} htmlFor="profile-engine">
+              <select
+                id="profile-engine"
+                value={engine}
+                onChange={(e) => {
+                  const nextEngine = e.target.value as BrowserEngine;
+                  setEngine(nextEngine);
+                  setBrowserVersion('');
+                  setVersionNotice(isEdit && (savedProfile?.browser_version || '') !== '');
+                }}
+              >
+                <option value="camoucat">Camoucat (Firefox)</option>
+                <option value="camouwolf">Camouwolf (Chromium)</option>
+              </select>
+            </Field>
             <Field label={t('Hệ điều hành (OS):', 'Operating System (OS):')} htmlFor="profile-os">
               <select id="profile-os" value={os} onChange={(e) => setOs(e.target.value)}>
                 <option value="windows">Windows</option>
@@ -610,7 +692,10 @@ export default function ProfileEditor({
                 <option value="linux">Linux</option>
               </select>
             </Field>
-            <Field label={t('Phiên bản Camoufox ghim:', 'Pinned Camoufox Version:')} htmlFor="profile-version">
+          </div>
+
+          <div className="cm-grid-2">
+            <Field label={t('Phiên bản trình duyệt ghim:', 'Pinned Browser Version:')} htmlFor="profile-version">
               <select
                 id="profile-version"
                 value={browserVersion}
@@ -621,11 +706,31 @@ export default function ProfileEditor({
                 }}
               >
                 <option value="">{t('Mặc định hệ thống', 'System default')}</option>
-                {snapshot.versions.map((v) => (
+                {hasMissingPinnedVersion ? (
+                  <option value={browserVersion}>
+                    {formatVersionLabel(browserVersion) || browserVersion} ({t('Chưa cài đặt', 'Not installed')})
+                  </option>
+                ) : null}
+                {matchingVersions.map((v) => (
                   <option key={v.id} value={v.id}>
-                    {v.id} {v.name ? `(${v.name})` : ''}
+                    {formatVersionLabel(v.name || v.id) || v.id} {v.id && v.name && v.name !== v.id ? `(${v.id})` : ''}
                   </option>
                 ))}
+              </select>
+            </Field>
+            <Field label={t('Độ phân giải màn hình:', 'Screen Resolution:')} htmlFor="profile-screen-resolution">
+              <select
+                id="profile-screen-resolution"
+                value={screenResolution}
+                onChange={(e) => setScreenResolution(e.target.value)}
+              >
+                <option value="">{t('Mặc định (Ngẫu nhiên)', 'Default (Random)')}</option>
+                <option value="1920x1080">1920 × 1080 (FHD)</option>
+                <option value="1366x768">1366 × 768 (Laptop)</option>
+                <option value="1536x864">1536 × 864</option>
+                <option value="1440x900">1440 × 900 (MacBook)</option>
+                <option value="1600x900">1600 × 900</option>
+                <option value="2560x1440">2560 × 1440 (2K QHD)</option>
               </select>
             </Field>
           </div>
@@ -633,27 +738,11 @@ export default function ProfileEditor({
           {versionNotice ? (
             <div className="cm-banner cm-banner-warning" style={{ marginBottom: 12 }}>
               {t(
-                'Lưu ý: Thay đổi phiên bản trình duyệt Camoufox có thể cập nhật User-Agent đối với các website đã truy cập.',
-                'Note: Changing the Camoufox browser version may update User-Agent for previously visited websites.'
+                `Lưu ý: Thay đổi phiên bản ${engineLabel(engine)} có thể cập nhật User-Agent đối với các website đã truy cập.`,
+                `Note: Changing the ${engineLabel(engine)} version may update User-Agent for previously visited websites.`
               )}
             </div>
           ) : null}
-
-          <Field label={t('Độ phân giải màn hình:', 'Screen Resolution:')} htmlFor="profile-screen-resolution">
-            <select
-              id="profile-screen-resolution"
-              value={screenResolution}
-              onChange={(e) => setScreenResolution(e.target.value)}
-            >
-              <option value="">{t('Mặc định (Ngẫu nhiên)', 'Default (Random)')}</option>
-              <option value="1920x1080">1920 × 1080 (FHD)</option>
-              <option value="1366x768">1366 × 768 (Laptop)</option>
-              <option value="1536x864">1536 × 864</option>
-              <option value="1440x900">1440 × 900 (MacBook)</option>
-              <option value="1600x900">1600 × 900</option>
-              <option value="2560x1440">2560 × 1440 (2K QHD)</option>
-            </select>
-          </Field>
 
           <Field label={t('Công cụ tìm kiếm:', 'Search Engine:')} htmlFor="profile-search-engine">
             <select id="profile-search-engine" value={searchEngine} onChange={(e) => setSearchEngine(e.target.value)}>
@@ -672,22 +761,24 @@ export default function ProfileEditor({
             <label className="cm-row" style={{ cursor: 'pointer', fontWeight: 500 }}>
               <input
                 type="checkbox"
+                className="cm-checkbox"
                 checked={usePreset}
-                onChange={(e) => {
-                  const checked = e.target.checked;
-                  setUsePreset(checked);
-                  setPresetNotice(isEdit && checked !== Boolean(savedProfile?.fingerprint_meta?.use_preset));
-                }}
+                onChange={(e) => setUsePreset(e.target.checked)}
               />
-              <span>{t('Fingerprint mẫu Camoufox (dữ liệu mới nhất)', 'Camoufox Preset Fingerprint (latest data)')}</span>
+              <span>
+                {t(
+                  `Fingerprint mẫu ${engineLabel(engine)} (dữ liệu mới nhất)`,
+                  `${engineLabel(engine)} Preset Fingerprint (latest data)`
+                )}
+              </span>
             </label>
           </div>
 
-          {presetNotice ? (
-            <div className="cm-banner cm-banner-info" style={{ marginBottom: 12 }}>
+          {fingerprintChanged ? (
+            <div className="cm-banner cm-banner-warning" style={{ marginBottom: 12 }}>
               {t(
-                'Lưu ý: Lưu thay đổi chế độ fingerprint mẫu sẽ sinh fingerprint mới và thay đổi danh tính của profile hiện tại.',
-                'Note: Saving changes to fingerprint preset mode will generate a new fingerprint and alter the identity of the current profile.'
+                'Lưu ý: Thay đổi Engine, Hệ điều hành, Độ phân giải màn hình hoặc chế độ Fingerprint mẫu sẽ tái tạo fingerprint mới và thay đổi danh tính thiết bị của hồ sơ này.',
+                'Note: Changing Engine, OS, Screen Resolution, or Preset Fingerprint mode will regenerate the fingerprint and alter this profile’s device identity.'
               )}
             </div>
           ) : null}
@@ -735,7 +826,7 @@ export default function ProfileEditor({
                 <option value="">{t('-- Chọn proxy --', '-- Select proxy --')}</option>
                 {snapshot.proxies.map((px) => (
                   <option key={px.id} value={px.id}>
-                    {px.name || px.id} ({px.server})
+                    {px.name || px.id} ({maskServerString(px.server)})
                   </option>
                 ))}
               </select>
@@ -950,6 +1041,18 @@ export default function ProfileEditor({
                 )}
           </div>
 
+          <div className="cm-field-hint" style={{ marginBottom: 10 }}>
+            {engine === 'camouwolf'
+              ? t(
+                  'Camouwolf (Chromium) hỗ trợ thư mục tiện ích đã giải nén (unpacked extension folder chứa manifest.json).',
+                  'Camouwolf (Chromium) supports unpacked extension folders (containing manifest.json).'
+                )
+              : t(
+                  'Camoucat (Firefox) hỗ trợ tệp tiện ích (.xpi / .zip) hoặc thư mục tiện ích đã giải nén.',
+                  'Camoucat (Firefox) supports extension archives (.xpi / .zip) or unpacked extension folders.'
+                )}
+          </div>
+
           <Field label={t('Tiện ích mở rộng đã cài (Extensions / Addons):', 'Installed Extensions (Addons):')}>
             <div className="cm-list-box" style={{ marginBottom: 10 }}>
               {extensions.length === 0 ? (
@@ -957,11 +1060,11 @@ export default function ProfileEditor({
               ) : (
                 extensions.map((ext) => (
                   <div key={ext} className="cm-list-item">
-                    <span>{ext}</span>
+                    <span className="cm-cell-truncate" title={ext}>{ext}</span>
                     <Button
                       variant="danger"
                       size="sm"
-                      disabled={busyExt || saving}
+                      disabled={busyExt || saving || loadingFull}
                       onClick={() => handleRemoveExtension(ext)}
                     >
                       {t('Xóa tiện ích', 'Remove extension')}
@@ -973,14 +1076,16 @@ export default function ProfileEditor({
             <div className="cm-row" style={{ flexWrap: 'wrap' }}>
               <Button
                 variant="secondary"
-                disabled={busyExt || saving}
+                disabled={busyExt || saving || loadingFull}
                 onClick={() => handleImportExtension(false)}
               >
-                {t('Thêm file tiện ích (.xpi / .zip)', 'Add extension archive (.xpi / .zip)')}
+                {engine === 'camouwolf'
+                  ? t('Thêm file nén tiện ích (.zip)', 'Add extension archive (.zip)')
+                  : t('Thêm file tiện ích (.xpi / .zip)', 'Add extension archive (.xpi / .zip)')}
               </Button>
               <Button
                 variant="secondary"
-                disabled={busyExt || saving}
+                disabled={busyExt || saving || loadingFull}
                 onClick={() => handleImportExtension(true)}
               >
                 {t('Thêm thư mục tiện ích', 'Add extension directory')}

@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
-use std::{collections::{BTreeMap, BTreeSet}, fs, path::Path, sync::Arc};
-use crate::{files::{copy_tree, extract_zip, reject_link}, fingerprints::FingerprintService, network::Network, runtime::Runtime, store::{new_id, require_str, safe_component, string, utcnow, Store}};
+use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, sync::Arc};
+use crate::{engine::{engine_from_version_id, engine_of, engine_title, normalize_engine, strip_engine_prefix, ENGINE_CAMOUCAT}, files::{copy_tree, extract_zip, reject_link}, fingerprints::FingerprintService, network::Network, runtime::Runtime, store::{new_id, require_str, safe_component, string, utcnow, Store}};
 
 pub struct Profiles {
     store: Arc<Store>,
@@ -54,9 +54,17 @@ fn extension_identity(manifest: &Value) -> Result<&str> {
 
 fn validate_profile_schema(data: &Value, current: Option<&Value>) -> Result<Value> {
     let obj = data.as_object().ok_or_else(|| anyhow!("Dữ liệu hồ sơ phải là object"))?;
-    let mut record = current.cloned().unwrap_or_else(|| json!({"name":"", "group":"", "tags":[], "note":"", "browser_version":"", "os":"windows", "search_engine":"", "location":{}, "startup_urls":[], "bookmarks":[], "extensions":[], "fingerprint_meta":{}}));
+    let mut record = current.cloned().unwrap_or_else(|| json!({"name":"", "group":"", "tags":[], "note":"", "engine":ENGINE_CAMOUCAT, "browser_version":"", "os":"windows", "search_engine":"", "location":{}, "startup_urls":[], "bookmarks":[], "extensions":[], "fingerprint_meta":{}}));
     for key in ["name", "group", "note", "browser_version", "os", "proxy_id", "search_engine"] {
         if let Some(v) = obj.get(key) { record[key] = json!(v.as_str().ok_or_else(|| anyhow!("'{key}' phải là chuỗi"))?.trim()); }
+    }
+    if let Some(v) = obj.get("engine") {
+        let raw_eng = v.as_str().ok_or_else(|| anyhow!("'engine' phải là chuỗi"))?;
+        record["engine"] = json!(normalize_engine(raw_eng)?);
+    } else {
+        let curr_eng = string(&record, "engine");
+        let normalized = normalize_engine(curr_eng).unwrap_or(ENGINE_CAMOUCAT);
+        record["engine"] = json!(normalized);
     }
     let name = require_str(&record, "name")?;
     if name.chars().count() > 256 { bail!("Tên hồ sơ tối đa 256 ký tự"); }
@@ -138,15 +146,65 @@ impl Profiles {
         if self.runtime.is_running(id) { bail!("Hồ sơ '{id}' đang chạy, không thể thay đổi"); }
         Ok(record)
     }
-    fn version_major(&self, ver: &str) -> Result<u32> {
+    fn version_info(&self, ver: &str, engine: &str) -> Result<(u32, Option<String>, Option<PathBuf>)> {
         safe_component(ver)?;
         if let Some(installed) = self.store.get("versions", ver)? {
-            return Ok(crate::runtime::resolve_browser_major(Path::new(string(&installed, "path")), ver));
+            let path = PathBuf::from(string(&installed, "path"));
+            if path.is_file() {
+                let (major, full) = crate::runtime::resolve_browser_version_info(&path, ver, engine);
+                return Ok((major, Some(full), Some(path)));
+            }
         }
-        browser_major(ver)
+        let major = browser_major(ver)?;
+        let clean = strip_engine_prefix(ver).trim_start_matches(['v', 'V']);
+        let base = clean.split('-').next().unwrap_or("").trim();
+        let full = (base.split('.').count() >= 4).then(|| base.to_owned());
+        Ok((major, full, None))
+    }
+    fn installed_exe_path(&self, version_id: &str) -> Result<Option<PathBuf>> {
+        let ver = version_id.trim();
+        if ver.is_empty() {
+            return Ok(None);
+        }
+        safe_component(ver)?;
+        if let Some(installed) = self.store.get("versions", ver)? {
+            let path = PathBuf::from(string(&installed, "path"));
+            if path.is_file() {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
+    }
+    fn check_version_engine(&self, version_id: &str, engine: &str) -> Result<()> {
+        if version_id.is_empty() {
+            return Ok(());
+        }
+        safe_component(version_id)?;
+        let ver_engine = if let Some(installed) = self.store.get("versions", version_id)? {
+            engine_of(&installed)
+        } else {
+            engine_from_version_id(version_id)
+        };
+        if ver_engine != engine {
+            bail!(
+                "Phiên bản '{}' ({}) không tương thích với trình duyệt {}",
+                version_id,
+                engine_title(ver_engine),
+                engine_title(engine)
+            );
+        }
+        Ok(())
     }
     fn validate(&self, data: &Value, current: Option<&Value>) -> Result<Value> {
         let mut record = validate_profile_schema(data, current)?;
+        let target_engine = engine_of(&record);
+        let engine_changed = current.is_some_and(|old| engine_of(old) != target_engine);
+        if engine_changed && data.get("browser_version").is_none() {
+            record["browser_version"] = json!("");
+        }
+        let ver_id = string(&record, "browser_version").to_owned();
+        self.check_version_engine(&ver_id, target_engine)?;
+
         let proxy_id = string(&record, "proxy_id");
         if !proxy_id.is_empty() && self.store.get("proxies", proxy_id)?.is_none() { bail!("Proxy không tồn tại"); }
         if current.is_some_and(|old| string(old, "proxy_id") != proxy_id) {
@@ -155,9 +213,17 @@ impl Profiles {
             } else {
                 record["location"] = validate_location(&Value::Null)?;
             }
-            if record.get("fingerprint").and_then(Value::as_object).is_some_and(|fp| !fp.is_empty()) {
+            if !engine_changed
+                && record.get("fingerprint").and_then(Value::as_object).is_some_and(|fp| !fp.is_empty())
+            {
                 let location = record["location"].clone();
-                self.fingerprints.apply_location(&mut record["fingerprint"], &location)?;
+                let exe_path = self.installed_exe_path(&ver_id)?;
+                self.fingerprints.apply_location_for_engine(
+                    &mut record["fingerprint"],
+                    &location,
+                    target_engine,
+                    exe_path.as_deref(),
+                )?;
             }
         }
         Ok(record)
@@ -176,9 +242,22 @@ impl Profiles {
     }
     pub fn create(&self, data: Value) -> Result<Value> {
         let _guard = self.store.operation.lock();
-        let mut record = self.validate(&data, None)?;
+        let settings = self.store.settings()?;
+        let mut data_with_defaults = data;
+        if let Some(obj) = data_with_defaults.as_object_mut() {
+            let missing_or_empty = match obj.get("engine") {
+                None | Some(Value::Null) => true,
+                Some(Value::String(s)) => s.trim().is_empty(),
+                Some(_) => false,
+            };
+            if missing_or_empty {
+                let def_eng = normalize_engine(string(&settings, "default_engine"))
+                    .unwrap_or(ENGINE_CAMOUCAT);
+                obj.insert("engine".into(), json!(def_eng));
+            }
+        }
+        let mut record = self.validate(&data_with_defaults, None)?;
         if record.get("proxy_id").is_none() {
-            let settings = self.store.settings()?;
             record["proxy_id"] = if settings["auto_assign_proxy"].as_bool().unwrap_or(false) { json!(self.auto_proxy()?) } else {
                 let default = string(&settings,"default_proxy_id");
                 json!(if !default.is_empty() && self.store.get("proxies", default)?.is_some() { default } else { "" })
@@ -194,7 +273,7 @@ impl Profiles {
         let id = new_id(); record["id"] = json!(id);
         let path = self.store.profile_dir(&id)?;
         let result = (|| { self.directories(&id)?; self.store.put("profiles", record) })();
-        if result.is_err() && path.exists() { fs::remove_dir_all(&path).context("Dọn hồ sơ tạo thất bại")?; }
+        if result.is_err() && path.exists() { let _ = fs::remove_dir_all(&path); }
         let saved = result?;
         self.store.log("INFO", &format!("Đã tạo hồ sơ '{}'",string(&saved,"name")), &id)?;
         Ok(saved)
@@ -203,18 +282,36 @@ impl Profiles {
         let _guard = self.store.operation.lock();
         let old = self.closed(id)?;
         let mut record = self.validate(&data, Some(&old))?;
-        if data.get("location").is_some() && string(&old,"proxy_id") == string(&record,"proxy_id") {
-            let location = record["location"].clone();
-            self.fingerprints.apply_location(&mut record["fingerprint"], &location)?;
-        }
-        if string(&old,"os") != string(&record,"os")
+        let target_engine = engine_of(&record).to_owned();
+        let engine_changed = engine_of(&old) != target_engine.as_str();
+        let needs_regen = engine_changed
+            || string(&old,"os") != string(&record,"os")
             || old["fingerprint_meta"]["use_preset"].as_bool().unwrap_or(false) != record["fingerprint_meta"]["use_preset"].as_bool().unwrap_or(false)
-            || string(&old["fingerprint_meta"], "screen") != string(&record["fingerprint_meta"], "screen") {
+            || string(&old["fingerprint_meta"], "screen") != string(&record["fingerprint_meta"], "screen");
+
+        if !needs_regen && data.get("location").is_some() && string(&old,"proxy_id") == string(&record,"proxy_id") {
+            let location = record["location"].clone();
+            let exe_path = self.installed_exe_path(string(&record, "browser_version"))?;
+            self.fingerprints.apply_location_for_engine(
+                &mut record["fingerprint"],
+                &location,
+                &target_engine,
+                exe_path.as_deref(),
+            )?;
+        }
+        if needs_regen {
             record["fingerprint"] = self.fingerprints.generate(&record)?;
             record["fingerprint_meta"]["regenerated_at"] = json!(utcnow());
         } else if old["browser_version"] != record["browser_version"] && !string(&record,"browser_version").is_empty() {
-            let major = self.version_major(string(&record,"browser_version"))?;
-            self.fingerprints.retarget_version(&mut record["fingerprint"], major)?;
+            let ver = string(&record, "browser_version").to_owned();
+            let (major, full, exe_path) = self.version_info(&ver, &target_engine)?;
+            self.fingerprints.retarget_version_for_engine(
+                &mut record["fingerprint"],
+                major,
+                full.as_deref(),
+                &target_engine,
+                exe_path.as_deref(),
+            )?;
         }
         self.directories(id)?;
         self.store.put("profiles", record)
@@ -235,9 +332,12 @@ impl Profiles {
                 if source.join(folder).exists() { copy_tree(&source.join(folder), &target.join(folder))?; }
             }
             if full {
-                for lock in ["parent.lock","lock",".parentlock",".startup-incomplete"] {
+                for lock in [
+                    "parent.lock", "lock", ".parentlock", ".startup-incomplete",
+                    "SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile",
+                ] {
                     let path = target.join("browser").join(lock);
-                    if path.exists() { fs::remove_file(path)?; }
+                    if path.exists() { let _ = fs::remove_file(path); }
                 }
             } else {
                 record["fingerprint"] = self.fingerprints.generate(&record)?;
@@ -246,7 +346,7 @@ impl Profiles {
             }
             self.store.put("profiles", record)
         })();
-        if result.is_err() && target.exists() { fs::remove_dir_all(target)?; }
+        if result.is_err() && target.exists() { let _ = fs::remove_dir_all(&target); }
         result
     }
     pub fn delete_many(&self, ids: &[String]) -> Result<()> {
@@ -270,8 +370,16 @@ impl Profiles {
             if old["browser_version"] != record["browser_version"] && !string(&record,"browser_version").is_empty()
                 && record.get("fingerprint").and_then(Value::as_object).is_some_and(|fp| !fp.is_empty())
             {
-                let major = self.version_major(string(&record,"browser_version"))?;
-                self.fingerprints.retarget_version(&mut record["fingerprint"], major)?;
+                let engine = engine_of(&record).to_owned();
+                let ver = string(&record, "browser_version").to_owned();
+                let (major, full, exe_path) = self.version_info(&ver, &engine)?;
+                self.fingerprints.retarget_version_for_engine(
+                    &mut record["fingerprint"],
+                    major,
+                    full.as_deref(),
+                    &engine,
+                    exe_path.as_deref(),
+                )?;
             }
             Ok(record)
         }).collect::<Result<Vec<_>>>()?;
@@ -302,20 +410,20 @@ impl Profiles {
 
         let mut seen = BTreeSet::new();
         let ordered: Vec<&String> = ids.iter().filter(|id| seen.insert((*id).clone())).collect();
-        for id in &ordered {
-            self.closed(id.as_str())?;
-        }
-
-        let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut records = Vec::with_capacity(ordered.len());
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for (index, id) in ordered.iter().enumerate() {
+            let old = self.closed(id.as_str())?;
             let px_id = string(&proxies[index % proxies.len()], "id").to_owned();
-            groups.entry(px_id).or_default().push((*id).clone());
+            let updated = self.validate(&json!({ "proxy_id": px_id }), Some(&old))?;
+            *counts.entry(px_id).or_insert(0) += 1;
+            records.push(updated);
         }
-        let mut summary = Vec::with_capacity(groups.len());
-        for (px_id, group) in groups {
-            self.set_many(&group, "proxy_id", json!(px_id.clone()))?;
-            summary.push(json!({"proxy_id": px_id, "count": group.len()}));
-        }
+        self.store.put_batch(records.into_iter().map(|r| ("profiles", r)).collect())?;
+        let summary = counts
+            .into_iter()
+            .map(|(proxy_id, count)| json!({ "proxy_id": proxy_id, "count": count }))
+            .collect();
         Ok(summary)
     }
 
@@ -417,7 +525,13 @@ impl Profiles {
 }
 
 pub fn browser_major(version: &str) -> Result<u32> {
-    version.trim_start_matches('v').split('.').next().unwrap_or("").parse().context("Phiên bản trình duyệt không hợp lệ")
+    let clean = strip_engine_prefix(version).trim_start_matches(['v', 'V']);
+    clean
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .parse()
+        .context("Phiên bản trình duyệt không hợp lệ")
 }
 
 #[cfg(test)]

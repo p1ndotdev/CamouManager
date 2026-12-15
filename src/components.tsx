@@ -23,7 +23,14 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(function 
     .join(' ');
 
   return (
-    <button ref={ref} type={type} className={classes} disabled={disabled || loading} {...rest}>
+    <button
+      ref={ref}
+      type={type}
+      className={classes}
+      disabled={disabled || loading}
+      aria-busy={loading || undefined}
+      {...rest}
+    >
       {children}
     </button>
   );
@@ -343,16 +350,24 @@ export function VirtualTable<T>({
 
   const totalHeight = items.length * rowHeight;
   const maxScrollTop = Math.max(0, totalHeight - viewportHeight);
-  const effectiveScrollTop = Math.min(scrollTop, maxScrollTop);
+  const shrankPastScroll = scrollTop > 0 && totalHeight <= scrollTop;
+  const effectiveScrollTop = shrankPastScroll ? 0 : Math.min(scrollTop, maxScrollTop);
 
   useEffect(() => {
+    if (scrollTop > 0 && totalHeight <= scrollTop) {
+      setScrollTop(0);
+      if (containerRef.current) {
+        containerRef.current.scrollTop = 0;
+      }
+      return;
+    }
     if (scrollTop > maxScrollTop) {
       setScrollTop(maxScrollTop);
       if (containerRef.current && containerRef.current.scrollTop > maxScrollTop) {
         containerRef.current.scrollTop = maxScrollTop;
       }
     }
-  }, [maxScrollTop, scrollTop]);
+  }, [maxScrollTop, scrollTop, totalHeight]);
 
   if (isEmptyView) {
     return <div className="cm-vtable-empty-wrap">{empty}</div>;
@@ -532,9 +547,10 @@ export function GroupSelector({ id, value, options, onChange, placeholder }: Gro
   const [customMode, setCustomMode] = useState(false);
   const prevOptionsRef = useRef(options);
   useEffect(() => {
-    if (prevOptionsRef.current !== options) {
+    const prev = prevOptionsRef.current;
+    if (prev !== options) {
       prevOptionsRef.current = options;
-      if (value !== '' && options.includes(value)) {
+      if (value !== '' && !prev.includes(value) && options.includes(value)) {
         setCustomMode(false);
       }
     }

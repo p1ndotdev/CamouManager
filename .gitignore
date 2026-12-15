@@ -21,6 +21,7 @@ src-tauri/gen/
 *.sqlite3-*
 *.db
 *.cmz
+*.camoubak
 
 # Editor and operating system artifacts
 .idea/

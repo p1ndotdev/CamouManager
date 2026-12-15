@@ -1,16 +1,23 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { openPath, request, savePath } from './api';
+import { request } from './api';
+import { BackupCreateModal, BackupInspectRestoreModal } from './BackupModals';
 import { Button, Column, ConfirmDialog, EmptyState, Field, GroupSelector, Modal, StatusBadge, TagsSelector, VirtualTable } from './components';
 import ProfileEditor from './ProfileEditor';
 import { useI18n } from './i18n';
 import type {
   AppSnapshot,
-  BackupInspection,
   BatchResult,
+  BrowserEngine,
   MessageLevel,
   Profile,
   Status,
 } from './types';
+import {
+  engineLabel,
+  extractGroupsAndTags,
+  formatVersionLabel,
+  maskServerString,
+} from './utils';
 
 export interface ProfilesProps {
   snapshot: AppSnapshot;
@@ -22,6 +29,55 @@ export interface ProfilesProps {
 }
 
 type SortMode = 'name_asc' | 'name_desc' | 'newest' | 'oldest';
+
+const isActiveState = (state?: Status['state']): boolean =>
+  state === 'running' || state === 'starting' || state === 'stopping';
+
+const isTransitionState = (state?: Status['state']): boolean =>
+  state === 'starting' || state === 'stopping';
+
+function InlineNoteEditor({
+  initialValue,
+  placeholder,
+  onCommit,
+  onCancel,
+}: {
+  initialValue: string;
+  placeholder: string;
+  onCommit: (value: string) => void;
+  onCancel: () => void;
+}) {
+  const [value, setValue] = useState(initialValue);
+  const doneRef = useRef(false);
+
+  return (
+    <input
+      type="text"
+      autoFocus
+      value={value}
+      onClick={(e) => e.stopPropagation()}
+      onChange={(e) => setValue(e.target.value)}
+      onBlur={() => {
+        if (doneRef.current) return;
+        doneRef.current = true;
+        onCommit(value);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          doneRef.current = true;
+          onCommit(value);
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          doneRef.current = true;
+          onCancel();
+        }
+      }}
+      style={{ width: '100%', padding: '2px 6px', fontSize: 12 }}
+      placeholder={placeholder}
+    />
+  );
+}
 
 export default function Profiles({
   snapshot,
@@ -41,6 +97,7 @@ export default function Profiles({
   const [debouncedTagFilter, setDebouncedTagFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [proxyFilter, setProxyFilter] = useState('ALL');
+  const [engineFilter, setEngineFilter] = useState<'ALL' | BrowserEngine>('ALL');
   const [sortMode, setSortMode] = useState<SortMode>('name_asc');
 
   const [pageSize, setPageSize] = useState<number>(50);
@@ -49,7 +106,6 @@ export default function Profiles({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [busyAction, setBusyAction] = useState(false);
   const [editingCell, setEditingCell] = useState<{ id: string; field: 'note' } | null>(null);
-  const [editingValue, setEditingValue] = useState('');
   const [tagPopover, setTagPopover] = useState<{ profileId: string; x: number; y: number } | null>(null);
   const [tagPopoverText, setTagPopoverText] = useState('');
 
@@ -70,6 +126,7 @@ export default function Profiles({
   const [fpLoading, setFpLoading] = useState(false);
   const [fpConfirmRegen, setFpConfirmRegen] = useState(false);
   const [fpRegenerating, setFpRegenerating] = useState(false);
+  const fpReqRef = useRef(0);
 
   const [deleteIds, setDeleteIds] = useState<string[] | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -92,54 +149,27 @@ export default function Profiles({
   const [batchVersionSaving, setBatchVersionSaving] = useState(false);
 
   const [backupModalIds, setBackupModalIds] = useState<string[] | null>(null);
-  const [backupSelectedSet, setBackupSelectedSet] = useState<Set<string>>(() => new Set());
-  const [backupDest, setBackupDest] = useState('');
-  const [backupPassword, setBackupPassword] = useState('');
-  const [backupUnencryptedConfirm, setBackupUnencryptedConfirm] = useState(false);
-  const [backupCreating, setBackupCreating] = useState(false);
-  const [backupProgress, setBackupProgress] = useState<{
-    current: number;
-    total: number;
-    percent?: number;
-    profile_name: string;
-    phase: string;
-  } | null>(null);
-
-  useEffect(() => {
-    if (!backupCreating) {
-      setBackupProgress(null);
-      return;
-    }
-    let active = true;
-    const timer = window.setInterval(async () => {
-      try {
-        const st = await request<{ backup?: { progress?: { active: boolean; current: number; total: number; profile_name: string; phase: string } } }>('app.status');
-        if (active && st?.backup?.progress?.active) {
-          setBackupProgress(st.backup.progress);
-        }
-      } catch {
-        // ignore status poll errors
-      }
-    }, 250);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-    };
-  }, [backupCreating]);
-
   const [restoreOpen, setRestoreOpen] = useState(false);
-  const [restorePath, setRestorePath] = useState('');
-  const [restorePassword, setRestorePassword] = useState('');
-  const [restoreInspection, setRestoreInspection] = useState<BackupInspection | null>(null);
-  const [restoreInspecting, setRestoreInspecting] = useState(false);
-  const [restoreConfirmMissing, setRestoreConfirmMissing] = useState(false);
-  const [restoring, setRestoring] = useState(false);
-  const restoreReqRef = useRef(0);
-  useEffect(() => () => {
-    restoreReqRef.current += 1;
-  }, []);
 
   const [helpOpen, setHelpOpen] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      fpReqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!rowMenu && !tagPopover) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setRowMenu(null);
+        setTagPopover(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [rowMenu, tagPopover]);
 
   // Debounce search query 150ms
   useEffect(() => {
@@ -185,7 +215,7 @@ export default function Profiles({
   const proxyNameById = useMemo(() => {
     const map = new Map<string, string>();
     for (const px of snapshot.proxies) {
-      map.set(px.id, px.name || px.server || px.id);
+      map.set(px.id, px.name || maskServerString(px.server) || px.id);
     }
     return map;
   }, [snapshot.proxies]);
@@ -218,7 +248,10 @@ export default function Profiles({
         cpu_percent: st ? st.cpu_percent : (p.cpu_percent ?? 0),
         memory_mb: st ? st.memory_mb : (p.memory_mb ?? 0),
         error: st ? st.error : (p.error ?? ''),
-        location: st?.egress_ip !== undefined && st.egress_ip !== p.location.ip ? { ...p.location, ip: st.egress_ip } : p.location,
+        location:
+          st?.egress_ip !== undefined && st.egress_ip !== p.location?.ip
+            ? { ...(p.location || {}), ip: st.egress_ip }
+            : p.location,
       };
       nextCache.set(p.id, { base: p, status: st, proxyName: resolvedProxyName, merged });
       result.push(merged);
@@ -235,30 +268,15 @@ export default function Profiles({
     }
     let count = 0;
     for (const p of profilesWithStatus) {
-      if (p.state === 'running') count += 1;
+      if (isActiveState(p.state)) count += 1;
     }
     return count;
   }, [runningCount, profilesWithStatus]);
 
-  const availableGroups = useMemo(() => {
-    const set = new Set<string>();
-    for (const p of snapshot.profiles) {
-      const g = (p.group || '').trim();
-      if (g) set.add(g);
-    }
-    return Array.from(set).sort((a, b) => a.localeCompare(b, locale));
-  }, [snapshot.profiles, locale]);
-
-  const availableTags = useMemo(() => {
-    const set = new Set<string>();
-    for (const p of snapshot.profiles) {
-      for (const tag of p.tags || []) {
-        const clean = tag.trim();
-        if (clean) set.add(clean);
-      }
-    }
-    return Array.from(set).sort((a, b) => a.localeCompare(b, locale));
-  }, [snapshot.profiles, locale]);
+  const { groups: availableGroups, tags: availableTags } = useMemo(
+    () => extractGroupsAndTags(snapshot.profiles, locale),
+    [snapshot.profiles, locale]
+  );
 
   // Filter and sort profiles (after live status overlay)
   const filteredProfiles = useMemo(() => {
@@ -286,9 +304,11 @@ export default function Profiles({
         continue;
       }
 
-      if (statusFilter === 'running' && state !== 'running') continue;
+      if (statusFilter === 'running' && !isActiveState(state)) continue;
       if (statusFilter === 'stopped' && state !== 'stopped') continue;
       if (statusFilter === 'error' && state !== 'error') continue;
+
+      if (engineFilter !== 'ALL' && (p.engine || 'camoucat') !== engineFilter) continue;
 
       if (proxyFilter === 'with_proxy' && !p.proxy_id) continue;
       if (proxyFilter === 'direct' && p.proxy_id) continue;
@@ -316,6 +336,7 @@ export default function Profiles({
     debouncedTagFilter,
     groupFilter,
     statusFilter,
+    engineFilter,
     proxyFilter,
     sortMode,
     locale,
@@ -323,31 +344,53 @@ export default function Profiles({
 
   useEffect(() => {
     setCurrentPage(1);
-  }, [debouncedSearch, debouncedTagFilter, groupFilter, statusFilter, proxyFilter, sortMode, pageSize]);
+  }, [debouncedSearch, debouncedTagFilter, groupFilter, statusFilter, engineFilter, proxyFilter, sortMode, pageSize]);
 
   const totalPages = pageSize > 0 ? Math.max(1, Math.ceil(filteredProfiles.length / pageSize)) : 1;
   const safePage = Math.min(currentPage, totalPages);
+
+  useEffect(() => {
+    if (currentPage > totalPages) {
+      setCurrentPage(totalPages);
+    }
+  }, [currentPage, totalPages]);
+
   const pagedProfiles = useMemo(() => {
     if (pageSize <= 0) return filteredProfiles;
     const start = (safePage - 1) * pageSize;
     return filteredProfiles.slice(start, start + pageSize);
   }, [filteredProfiles, pageSize, safePage]);
 
-  const profileMapRef = useRef<Map<string, Profile>>(new Map());
-  useEffect(() => {
+  const profileMap = useMemo(() => {
     const map = new Map<string, Profile>();
     for (const p of profilesWithStatus) {
       map.set(p.id, p);
     }
-    profileMapRef.current = map;
+    return map;
   }, [profilesWithStatus]);
+
+  const selectedEngines = useMemo(() => {
+    const engines = new Set<BrowserEngine>();
+    for (const id of selectedIds) {
+      const p = profileMap.get(id);
+      if (p) engines.add(p.engine || 'camoucat');
+    }
+    return Array.from(engines);
+  }, [selectedIds, profileMap]);
+
+  const isMixedBatchEngines = selectedEngines.length > 1;
+  const batchTargetEngine: BrowserEngine | null = selectedEngines.length === 1 ? selectedEngines[0] : null;
+  const batchCompatibleVersions = useMemo(() => {
+    if (!batchTargetEngine) return [];
+    return snapshot.versions.filter((v) => (v.engine || 'camoucat') === batchTargetEngine);
+  }, [snapshot.versions, batchTargetEngine]);
 
   const handleBatchErrors = useCallback(
     (actionLabel: string, res: BatchResult) => {
       if (res?.errors && res.errors.length > 0) {
         const details = res.errors
           .map((e) => {
-            const p = profileMapRef.current.get(e.id);
+            const p = profileMap.get(e.id);
             return `${p ? p.name : e.id.slice(0, 8)}: ${e.message}`;
           })
           .join('; ');
@@ -360,7 +403,7 @@ export default function Profiles({
         );
       }
     },
-    [onMessage, t]
+    [onMessage, profileMap, t]
   );
 
   const launchProfiles = useCallback(
@@ -424,11 +467,15 @@ export default function Profiles({
   }, []);
   const isAllSelected = filteredProfiles.length > 0 && filteredProfiles.every((p) => selectedIds.has(p.id));
   const handleToggleSelectAll = useCallback(() => {
-    if (isAllSelected) {
-      setSelectedIds(new Set());
-    } else {
-      setSelectedIds(new Set(filteredProfiles.map((p) => p.id)));
-    }
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (isAllSelected) {
+        for (const p of filteredProfiles) next.delete(p.id);
+      } else {
+        for (const p of filteredProfiles) next.add(p.id);
+      }
+      return next;
+    });
   }, [isAllSelected, filteredProfiles]);
 
   const openEditModal = useCallback((p: Profile) => {
@@ -443,13 +490,16 @@ export default function Profiles({
 
   const openFingerprintModal = useCallback(
     async (p: Profile) => {
+      const reqId = ++fpReqRef.current;
       setFpTarget(p);
       setFpConfirmRegen(false);
       setFpLoading(true);
       try {
         const full = await request<Profile>('profile.get', { id: p.id });
+        if (reqId !== fpReqRef.current) return;
         setFpTarget(full);
       } catch (err) {
+        if (reqId !== fpReqRef.current) return;
         onMessage(
           t(
             `Không thể tải fingerprint: ${err instanceof Error ? err.message : String(err)}`,
@@ -458,7 +508,7 @@ export default function Profiles({
           'error'
         );
       } finally {
-        setFpLoading(false);
+        if (reqId === fpReqRef.current) setFpLoading(false);
       }
     },
     [onMessage, t]
@@ -466,10 +516,6 @@ export default function Profiles({
 
   const openBackupModal = useCallback((ids: string[]) => {
     setBackupModalIds(ids);
-    setBackupSelectedSet(new Set(ids));
-    setBackupDest('');
-    setBackupPassword('');
-    setBackupUnencryptedConfirm(false);
   }, []);
 
   const quickAssignProxy = useCallback(
@@ -493,7 +539,7 @@ export default function Profiles({
   const commitInlineEdit = useCallback(
     async (row: Profile, field: 'tags' | 'note', rawValue: string) => {
       setEditingCell(null);
-      if (row.state === 'running') return;
+      if (isActiveState(row.state)) return;
       try {
         if (field === 'tags') {
           const nextTags = rawValue.split(',').map((s) => s.trim()).filter(Boolean);
@@ -529,6 +575,7 @@ export default function Profiles({
         render: (row, _idx, selected) => (
           <input
             type="checkbox"
+            className="cm-checkbox"
             aria-label={t(`Chọn profile ${row.name}`, `Select profile ${row.name}`)}
             checked={Boolean(selected)}
             onChange={(e) => toggleRowSelection(row.id, e.target.checked)}
@@ -541,18 +588,39 @@ export default function Profiles({
         header: sortMode === 'name_desc' ? t('Tên (Z-A)', 'Name (Z-A)') : t('Tên (A-Z)', 'Name (A-Z)'),
         flex: 2,
         render: (row) => (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-            <strong style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{row.name}</strong>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, overflow: 'hidden' }}>
+            <strong className="cm-cell-truncate" title={row.name}>
+              {row.name}
+            </strong>
             {row.group ? <span className="cm-pill-counter">{row.group}</span> : null}
           </div>
         ),
       },
       {
+        key: 'engine',
+        header: t('Engine / Phiên bản', 'Engine / Version'),
+        width: 175,
+        render: (row) => {
+          const eng = row.engine === 'camouwolf' ? 'camouwolf' : 'camoucat';
+          const ver = row.browser_version
+            ? formatVersionLabel(row.browser_version) || row.browser_version
+            : t('Mặc định', 'Default');
+          return (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, overflow: 'hidden' }}>
+              <span className={`cm-engine-badge cm-engine-badge--${eng}`}>{engineLabel(eng)}</span>
+              <span className="cm-cell-truncate cm-muted-text" title={row.browser_version || ver}>
+                {ver}
+              </span>
+            </div>
+          );
+        },
+      },
+      {
         key: 'id',
         header: 'ID',
-        width: 90,
+        width: 84,
         render: (row) => (
-          <span className="cm-muted-text" title={row.id}>
+          <span className="cm-muted-text" title={row.id} style={{ fontFamily: 'Consolas, monospace', fontSize: 11 }}>
             {row.id.slice(0, 8)}
           </span>
         ),
@@ -563,19 +631,20 @@ export default function Profiles({
         flex: 1,
         render: (row) => {
           const text = row.tags && row.tags.length > 0 ? row.tags.join(', ') : '-';
+          const locked = isActiveState(row.state);
           return (
             <span
-              className="cm-muted-text"
-              title={row.state === 'running' ? text : t('Bấm để chọn hoặc tạo thẻ', 'Click to pick or add tags')}
-              style={{ cursor: row.state === 'running' ? 'default' : 'pointer', display: 'block', width: '100%' }}
+              className="cm-cell-truncate cm-muted-text"
+              title={locked ? text : t('Bấm để chọn hoặc tạo thẻ', 'Click to pick or add tags')}
+              style={{ cursor: locked ? 'default' : 'pointer', width: '100%' }}
               onClick={(e) => {
-                if (row.state === 'running') return;
+                if (locked) return;
                 e.stopPropagation();
                 const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
                 setTagPopover({
                   profileId: row.id,
-                  x: Math.min(rect.left, window.innerWidth - 290),
-                  y: Math.min(rect.bottom + 4, window.innerHeight - 260),
+                  x: Math.max(8, Math.min(rect.left, window.innerWidth - 290)),
+                  y: Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 260)),
                 });
                 setTagPopoverText((row.tags || []).join(', '));
               }}
@@ -593,37 +662,25 @@ export default function Profiles({
           const isEditing = editingCell?.id === row.id && editingCell.field === 'note';
           if (isEditing) {
             return (
-              <input
-                type="text"
-                autoFocus
-                value={editingValue}
-                onClick={(e) => e.stopPropagation()}
-                onChange={(e) => setEditingValue(e.target.value)}
-                onBlur={() => void commitInlineEdit(row, 'note', editingValue)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    void commitInlineEdit(row, 'note', editingValue);
-                  } else if (e.key === 'Escape') {
-                    setEditingCell(null);
-                  }
-                }}
-                style={{ width: '100%', padding: '2px 6px', fontSize: 12 }}
+              <InlineNoteEditor
+                initialValue={row.note || ''}
                 placeholder={t('Ghi chú...', 'Note...')}
+                onCommit={(val) => void commitInlineEdit(row, 'note', val)}
+                onCancel={() => setEditingCell(null)}
               />
             );
           }
           const text = row.note && row.note.trim() ? row.note.trim() : '-';
+          const locked = isActiveState(row.state);
           return (
             <span
-              className="cm-muted-text"
-              title={row.state === 'running' ? text : t('Bấm để sửa ghi chú', 'Click to edit note')}
-              style={{ cursor: row.state === 'running' ? 'default' : 'pointer', display: 'block', width: '100%' }}
+              className="cm-cell-truncate cm-muted-text"
+              title={locked ? text : t('Bấm để sửa ghi chú', 'Click to edit note')}
+              style={{ cursor: locked ? 'default' : 'pointer', width: '100%' }}
               onClick={(e) => {
-                if (row.state === 'running') return;
+                if (locked) return;
                 e.stopPropagation();
                 setEditingCell({ id: row.id, field: 'note' });
-                setEditingValue(row.note || '');
               }}
             >
               {text}
@@ -639,7 +696,7 @@ export default function Profiles({
           <select
             aria-label={t(`Proxy cho ${row.name}`, `Proxy for ${row.name}`)}
             value={row.proxy_id || ''}
-            disabled={row.state === 'running'}
+            disabled={isActiveState(row.state)}
             onClick={(e) => e.stopPropagation()}
             onChange={(e) => void quickAssignProxy(row.id, e.target.value)}
             style={{ width: '100%', padding: '2px 6px', fontSize: 12 }}
@@ -647,7 +704,7 @@ export default function Profiles({
             <option value="">{t('Trực tiếp', 'Direct')}</option>
             {snapshot.proxies.map((px) => (
               <option key={px.id} value={px.id}>
-                {px.name || px.server || px.id}
+                {px.name || maskServerString(px.server) || px.id}
               </option>
             ))}
           </select>
@@ -656,7 +713,7 @@ export default function Profiles({
       {
         key: 'ext',
         header: 'EXT',
-        width: 60,
+        width: 56,
         align: 'center',
         render: (row) => (
           <span className="cm-muted-text">
@@ -667,22 +724,22 @@ export default function Profiles({
       {
         key: 'status',
         header: t('Trạng thái', 'Status'),
-        width: 215,
+        width: 210,
         render: (row) => {
           const st = row.state || 'stopped';
           const cpu = Number(row.cpu_percent || 0);
           const ram = Number(row.memory_mb || 0);
           return (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, overflow: 'hidden' }}>
               <StatusBadge state={st} error={row.error} />
               {st === 'running' ? (
-                <span className="cm-muted-text" style={{ fontSize: 11 }}>
+                <span className="cm-muted-text" style={{ fontSize: 11, whiteSpace: 'nowrap' }}>
                   {cpu.toFixed(1)}% / {ram.toFixed(0)}MB
                 </span>
               ) : row.error ? (
                 <span
-                  className="cm-muted-text"
-                  style={{ fontSize: 11, color: 'var(--danger)', overflow: 'hidden', textOverflow: 'ellipsis' }}
+                  className="cm-cell-truncate cm-muted-text"
+                  style={{ fontSize: 11, color: 'var(--danger)' }}
                   title={row.error}
                 >
                   {row.error}
@@ -695,13 +752,18 @@ export default function Profiles({
       {
         key: 'actions',
         header: t('Thao tác', 'Actions'),
-        width: 156,
+        width: 164,
         align: 'right',
         render: (row) => {
           const isRunning = row.state === 'running';
+          const isBusy = isTransitionState(row.state);
           return (
             <div className="cm-row" onClick={(e) => e.stopPropagation()}>
-              {isRunning ? (
+              {isBusy ? (
+                <Button variant="secondary" size="sm" loading={true} disabled={true}>
+                  {row.state === 'starting' ? t('Đang mở...', 'Starting...') : t('Đang dừng...', 'Stopping...')}
+                </Button>
+              ) : isRunning ? (
                 <Button variant="danger" size="sm" onClick={() => stopProfiles([row.id])}>
                   {t('Dừng', 'Stop')}
                 </Button>
@@ -718,8 +780,8 @@ export default function Profiles({
                   const rect = e.currentTarget.getBoundingClientRect();
                   setRowMenu({
                     profileId: row.id,
-                    x: Math.min(rect.left, window.innerWidth - 220),
-                    y: Math.min(rect.bottom + 4, window.innerHeight - 260),
+                    x: Math.max(8, Math.min(rect.left, window.innerWidth - 230)),
+                    y: Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 280)),
                   });
                 }}
               >
@@ -730,10 +792,10 @@ export default function Profiles({
         },
       },
     ],
-    [sortMode, toggleRowSelection, stopProfiles, launchProfiles, editingCell, editingValue, snapshot.proxies, quickAssignProxy, commitInlineEdit, t]
+    [sortMode, toggleRowSelection, stopProfiles, launchProfiles, editingCell, snapshot.proxies, quickAssignProxy, commitInlineEdit, t]
   );
 
-  const activeMenuProfile = rowMenu ? profileMapRef.current.get(rowMenu.profileId) || null : null;
+  const activeMenuProfile = rowMenu ? profileMap.get(rowMenu.profileId) || null : null;
 
   const handleConfirmClone = async () => {
     if (!cloneTarget) return;
@@ -953,6 +1015,16 @@ export default function Profiles({
   const handleBatchSetVersion = async () => {
     const ids = Array.from(selectedIds);
     if (ids.length === 0) return;
+    if (isMixedBatchEngines) {
+      onMessage(
+        t(
+          'Không thể đổi phiên bản hàng loạt cho các profile khác engine. Hãy chọn các profile cùng engine (Camoucat hoặc Camouwolf).',
+          'Cannot batch-change version across mixed browser engines. Select profiles using a single engine (Camoucat or Camouwolf).'
+        ),
+        'warning'
+      );
+      return;
+    }
     setBatchVersionSaving(true);
     try {
       await request<null>('profile.set_version', { ids, browser_version: batchVersionId });
@@ -960,8 +1032,8 @@ export default function Profiles({
       await onRefresh();
       onMessage(
         t(
-          `Đã cập nhật phiên bản Camoufox cho ${ids.length} profile.`,
-          `Updated Camoufox version for ${ids.length} profile${ids.length > 1 ? 's' : ''}.`
+          `Đã cập nhật phiên bản trình duyệt cho ${ids.length} profile.`,
+          `Updated browser version for ${ids.length} profile${ids.length > 1 ? 's' : ''}.`
         ),
         'info'
       );
@@ -975,107 +1047,6 @@ export default function Profiles({
       );
     } finally {
       setBatchVersionSaving(false);
-    }
-  };
-
-  const executeCreateBackup = async () => {
-    const ids = Array.from(backupSelectedSet);
-    if (ids.length === 0) {
-      onMessage(t('Vui lòng chọn ít nhất một profile để sao lưu.', 'Please select at least one profile to back up.'), 'warning');
-      return;
-    }
-    setBackupCreating(true);
-    try {
-      const outPath = await request<string>('backup.create', {
-        ids,
-        destination: backupDest.trim() || undefined,
-        password: backupPassword,
-      });
-      setBackupUnencryptedConfirm(false);
-      setBackupModalIds(null);
-      await onRefresh();
-      onMessage(t(`Đã tạo bản sao lưu thành công tại: ${outPath}`, `Backup created successfully at: ${outPath}`), 'info');
-      if (onNavigate) onNavigate('backups');
-    } catch (err) {
-      onMessage(
-        t(
-          `Lỗi tạo sao lưu: ${err instanceof Error ? err.message : String(err)}`,
-          `Failed to create backup: ${err instanceof Error ? err.message : String(err)}`
-        ),
-        'error'
-      );
-    } finally {
-      setBackupCreating(false);
-    }
-  };
-
-  const handleInspectRestoreFile = async (targetPath?: string): Promise<BackupInspection | null> => {
-    if (restoreInspecting || restoring) return null;
-    const p = (targetPath ?? restorePath).trim();
-    if (!p) {
-      onMessage(t('Vui lòng chọn file sao lưu.', 'Please select a backup file.'), 'warning');
-      return null;
-    }
-    const reqId = ++restoreReqRef.current;
-    setRestoreInspecting(true);
-    setRestoreConfirmMissing(false);
-    try {
-      const info = await request<BackupInspection>('backup.inspect', {
-        path: p,
-        password: restorePassword,
-      });
-      if (reqId !== restoreReqRef.current) return null;
-      setRestoreInspection(info);
-      return info;
-    } catch (err) {
-      if (reqId !== restoreReqRef.current) return null;
-      setRestoreInspection(null);
-      onMessage(
-        t(
-          `Lỗi kiểm tra file sao lưu: ${err instanceof Error ? err.message : String(err)}`,
-          `Failed to inspect backup file: ${err instanceof Error ? err.message : String(err)}`
-        ),
-        'error'
-      );
-      return null;
-    } finally {
-      if (reqId === restoreReqRef.current) setRestoreInspecting(false);
-    }
-  };
-
-  const executeRestoreBackup = async () => {
-    if (restoreInspecting || restoring) return;
-    const p = restorePath.trim();
-    if (!p) {
-      onMessage(t('Vui lòng chọn file sao lưu.', 'Please select a backup file.'), 'warning');
-      return;
-    }
-    setRestoring(true);
-    try {
-      const restored = await request<Profile[]>('backup.restore', {
-        path: p,
-        password: restorePassword,
-      });
-      setRestoreConfirmMissing(false);
-      setRestoreOpen(false);
-      await onRefresh();
-      onMessage(
-        t(
-          `Đã khôi phục an toàn ${restored.length} profile với ID mới.`,
-          `Safely restored ${restored.length} profile${restored.length > 1 ? 's' : ''} with new ID${restored.length > 1 ? 's' : ''}.`
-        ),
-        'info'
-      );
-    } catch (err) {
-      onMessage(
-        t(
-          `Lỗi khôi phục sao lưu: ${err instanceof Error ? err.message : String(err)}`,
-          `Failed to restore backup: ${err instanceof Error ? err.message : String(err)}`
-        ),
-        'error'
-      );
-    } finally {
-      setRestoring(false);
     }
   };
 
@@ -1111,14 +1082,7 @@ export default function Profiles({
           </Button>
           <Button
             variant="secondary"
-            onClick={() => {
-              restoreReqRef.current += 1;
-              setRestorePath('');
-              setRestorePassword('');
-              setRestoreInspection(null);
-              setRestoreConfirmMissing(false);
-              setRestoreOpen(true);
-            }}
+            onClick={() => setRestoreOpen(true)}
           >
             {t('Nhập sao lưu', 'Import backup')}
           </Button>
@@ -1197,7 +1161,7 @@ export default function Profiles({
                 size="sm"
                 disabled={busyAction}
                 onClick={() => {
-                  setBatchVersionId(snapshot.versions[0]?.id || '');
+                  setBatchVersionId(batchCompatibleVersions[0]?.id || '');
                   setBatchVersionOpen(true);
                 }}
               >
@@ -1312,6 +1276,19 @@ export default function Profiles({
           </div>
 
           <div className="cm-filter-item">
+            <label htmlFor="filter-engine">{t('Engine:', 'Engine:')}</label>
+            <select
+              id="filter-engine"
+              value={engineFilter}
+              onChange={(e) => setEngineFilter(e.target.value as 'ALL' | BrowserEngine)}
+            >
+              <option value="ALL">{t('Tất cả Engine', 'All engines')}</option>
+              <option value="camoucat">Camoucat</option>
+              <option value="camouwolf">Camouwolf</option>
+            </select>
+          </div>
+
+          <div className="cm-filter-item">
             <label htmlFor="filter-proxy">{t('Proxy:', 'Proxy:')}</label>
             <select
               id="filter-proxy"
@@ -1334,6 +1311,7 @@ export default function Profiles({
               setDebouncedTagFilter('');
               setGroupFilter('ALL');
               setStatusFilter('ALL');
+              setEngineFilter('ALL');
               setProxyFilter('ALL');
             }}
           >
@@ -1354,14 +1332,7 @@ export default function Profiles({
             actionLabel={t('Tạo profile', 'Create profile')}
             onAction={() => setEditorState({ open: true, profile: null })}
             secondaryLabel={t('Nhập bản sao lưu', 'Import backup')}
-            onSecondaryAction={() => {
-              restoreReqRef.current += 1;
-              setRestorePath('');
-              setRestorePassword('');
-              setRestoreInspection(null);
-              setRestoreConfirmMissing(false);
-              setRestoreOpen(true);
-            }}
+            onSecondaryAction={() => setRestoreOpen(true)}
           />
         ) : (
           <>
@@ -1378,8 +1349,8 @@ export default function Profiles({
                   e.preventDefault();
                   setRowMenu({
                     profileId: row.id,
-                    x: Math.min(e.clientX, window.innerWidth - 220),
-                    y: Math.min(e.clientY, window.innerHeight - 260),
+                    x: Math.max(8, Math.min(e.clientX, window.innerWidth - 230)),
+                    y: Math.max(8, Math.min(e.clientY, window.innerHeight - 280)),
                   });
                 }}
               />
@@ -1453,15 +1424,11 @@ export default function Profiles({
 
 
       {/* Inline Row Tags Picker Popover */}
-      {tagPopover && profileMapRef.current.get(tagPopover.profileId) ? (
+      {tagPopover && profileMap.get(tagPopover.profileId) ? (
         <>
           <div
             className="cm-menu-backdrop"
-            onClick={() => {
-              const p = profileMapRef.current.get(tagPopover.profileId);
-              setTagPopover(null);
-              if (p) void commitInlineEdit(p, 'tags', tagPopoverText);
-            }}
+            onClick={() => setTagPopover(null)}
           />
           <div
             className="cm-menu"
@@ -1473,7 +1440,7 @@ export default function Profiles({
                 setTagPopover(null);
               } else if (e.key === 'Enter' && (e.target as HTMLElement).tagName === 'INPUT') {
                 e.preventDefault();
-                const p = profileMapRef.current.get(tagPopover.profileId);
+                const p = profileMap.get(tagPopover.profileId);
                 setTagPopover(null);
                 if (p) void commitInlineEdit(p, 'tags', tagPopoverText);
               }
@@ -1497,7 +1464,7 @@ export default function Profiles({
                 variant="primary"
                 size="sm"
                 onClick={() => {
-                  const p = profileMapRef.current.get(tagPopover.profileId);
+                  const p = profileMap.get(tagPopover.profileId);
                   setTagPopover(null);
                   if (p) void commitInlineEdit(p, 'tags', tagPopoverText);
                 }}
@@ -1531,6 +1498,7 @@ export default function Profiles({
                 <button
                   type="button"
                   className="cm-menu-item"
+                  disabled={isTransitionState(activeMenuProfile.state)}
                   onClick={() => {
                     const id = activeMenuProfile.id;
                     setRowMenu(null);
@@ -1542,6 +1510,7 @@ export default function Profiles({
                 <button
                   type="button"
                   className="cm-menu-item"
+                  disabled={isTransitionState(activeMenuProfile.state)}
                   onClick={() => {
                     const id = activeMenuProfile.id;
                     setRowMenu(null);
@@ -1558,6 +1527,7 @@ export default function Profiles({
             <button
               type="button"
               className="cm-menu-item"
+              disabled={isTransitionState(activeMenuProfile.state)}
               onClick={() => {
                 const p = activeMenuProfile;
                 setRowMenu(null);
@@ -1569,6 +1539,7 @@ export default function Profiles({
             <button
               type="button"
               className="cm-menu-item"
+              disabled={isTransitionState(activeMenuProfile.state)}
               onClick={() => {
                 const p = activeMenuProfile;
                 setRowMenu(null);
@@ -1580,6 +1551,7 @@ export default function Profiles({
             <button
               type="button"
               className="cm-menu-item"
+              disabled={isTransitionState(activeMenuProfile.state)}
               onClick={() => {
                 const p = activeMenuProfile;
                 setRowMenu(null);
@@ -1594,6 +1566,7 @@ export default function Profiles({
             <button
               type="button"
               className="cm-menu-item"
+              disabled={isTransitionState(activeMenuProfile.state)}
               onClick={() => {
                 const id = activeMenuProfile.id;
                 setRowMenu(null);
@@ -1605,6 +1578,7 @@ export default function Profiles({
             <button
               type="button"
               className="cm-menu-item cm-menu-item-danger"
+              disabled={isTransitionState(activeMenuProfile.state)}
               onClick={() => {
                 const id = activeMenuProfile.id;
                 setRowMenu(null);
@@ -1709,6 +1683,7 @@ export default function Profiles({
           busy={fpRegenerating}
           title={t(`Fingerprint: ${fpTarget.name}`, `Fingerprint: ${fpTarget.name}`)}
           onClose={() => {
+            fpReqRef.current += 1;
             setFpTarget(null);
             setFpConfirmRegen(false);
           }}
@@ -1726,6 +1701,7 @@ export default function Profiles({
                 variant="secondary"
                 disabled={fpRegenerating}
                 onClick={() => {
+                  fpReqRef.current += 1;
                   setFpTarget(null);
                   setFpConfirmRegen(false);
                 }}
@@ -1789,11 +1765,13 @@ export default function Profiles({
           variant="danger"
           loading={deleting}
           onConfirm={handleConfirmDelete}
-          onCancel={() => setDeleteIds(null)}
+          onCancel={() => {
+            if (!deleting) setDeleteIds(null);
+          }}
         >
           <div className="cm-list-box">
             {deleteIds.map((id) => {
-              const p = profileMapRef.current.get(id);
+              const p = profileMap.get(id);
               return (
                 <div key={id} className="cm-list-item">
                   <span>{p ? p.name : id}</span>
@@ -1854,7 +1832,7 @@ export default function Profiles({
               <option value="">{t('Không dùng proxy (Trực tiếp)', 'No proxy (Direct connection)')}</option>
               {snapshot.proxies.map((px) => (
                 <option key={px.id} value={px.id}>
-                  {px.name || px.id} ({px.server})
+                  {px.name || px.id} ({maskServerString(px.server)})
                 </option>
               ))}
             </select>
@@ -1862,49 +1840,64 @@ export default function Profiles({
         </Modal>
       ) : null}
 
-      {/* Batch Change Camoufox Version Dialog */}
+      {/* Batch Change Browser Version Dialog */}
       {batchVersionOpen ? (
         <Modal
           open={true}
           busy={batchVersionSaving}
-          title={t('Đổi phiên bản Camoufox hàng loạt', 'Batch Change Camoufox Version')}
+          title={t('Đổi phiên bản trình duyệt hàng loạt', 'Batch Change Browser Version')}
           onClose={() => setBatchVersionOpen(false)}
-          width={440}
+          width={460}
           footer={
             <>
               <Button variant="secondary" onClick={() => setBatchVersionOpen(false)} disabled={batchVersionSaving}>
                 {t('Hủy bỏ', 'Cancel')}
               </Button>
-              <Button variant="primary" onClick={handleBatchSetVersion} loading={batchVersionSaving}>
+              <Button
+                variant="primary"
+                onClick={handleBatchSetVersion}
+                loading={batchVersionSaving}
+                disabled={isMixedBatchEngines || batchVersionSaving}
+              >
                 {t('Lưu phiên bản', 'Save version')}
               </Button>
             </>
           }
         >
+          {isMixedBatchEngines ? (
+            <div className="cm-banner cm-banner-danger" style={{ marginBottom: 12 }}>
+              {t(
+                'Các hồ sơ đang chọn sử dụng nhiều Engine khác nhau (Camoucat và Camouwolf). Vui lòng chỉ chọn các hồ sơ cùng một Engine để đổi phiên bản hàng loạt.',
+                'Selected profiles use mixed browser engines (Camoucat and Camouwolf). Please select profiles of a single engine to batch-change their version.'
+              )}
+            </div>
+          ) : null}
+
           <Field
             label={t(
-              `Chọn phiên bản Camoufox cho ${selectedIds.size} profile đã chọn:`,
-              `Select Camoufox version for ${selectedIds.size} selected profile${selectedIds.size > 1 ? 's' : ''}:`
+              `Chọn phiên bản ${batchTargetEngine ? engineLabel(batchTargetEngine) : ''} cho ${selectedIds.size} profile đã chọn:`,
+              `Select ${batchTargetEngine ? engineLabel(batchTargetEngine) : 'browser'} version for ${selectedIds.size} selected profile${selectedIds.size > 1 ? 's' : ''}:`
             )}
             htmlFor="batch-version-select"
           >
             <select
               id="batch-version-select"
               value={batchVersionId}
+              disabled={isMixedBatchEngines}
               onChange={(e) => setBatchVersionId(e.target.value)}
             >
               <option value="">{t('Mặc định hệ thống', 'System default')}</option>
-              {snapshot.versions.map((v) => (
+              {batchCompatibleVersions.map((v) => (
                 <option key={v.id} value={v.id}>
-                  {v.id} {v.name ? `(${v.name})` : ''}
+                  {formatVersionLabel(v.name || v.id) || v.id} {v.id && v.name && v.name !== v.id ? `(${v.id})` : ''}
                 </option>
               ))}
             </select>
           </Field>
           <div className="cm-banner cm-banner-warning" style={{ marginTop: 12 }}>
             {t(
-              'Lưu ý: Thay đổi phiên bản trình duyệt Camoufox có thể cập nhật User-Agent đối với các website đã truy cập.',
-              'Note: Changing the Camoufox browser version may update User-Agent for previously visited websites.'
+              'Lưu ý: Thay đổi phiên bản trình duyệt có thể cập nhật User-Agent đối với các website đã truy cập.',
+              'Note: Changing the browser version may update User-Agent for previously visited websites.'
             )}
           </div>
         </Modal>
@@ -1986,332 +1979,30 @@ export default function Profiles({
 
       {/* Backup Create Dialog */}
       {backupModalIds ? (
-        <Modal
-          open={true}
-          busy={backupCreating}
-          title={t('Tạo bản sao lưu Profile', 'Create Profile Backup')}
-          onClose={() => {
+        <BackupCreateModal
+          profiles={snapshot.profiles}
+          initialSelectedIds={backupModalIds}
+          onClose={() => setBackupModalIds(null)}
+          onCreated={async () => {
             setBackupModalIds(null);
-            setBackupUnencryptedConfirm(false);
+            await onRefresh();
+            if (onNavigate) onNavigate('backups');
           }}
-          width={540}
-          footer={
-            <>
-              <Button
-                variant="secondary"
-                onClick={() => {
-                  setBackupModalIds(null);
-                  setBackupUnencryptedConfirm(false);
-                }}
-                disabled={backupCreating}
-              >
-                {t('Hủy bỏ', 'Cancel')}
-              </Button>
-              <Button
-                variant="primary"
-                loading={backupCreating}
-                onClick={() => {
-                  if (backupSelectedSet.size === 0) {
-                    onMessage(t('Vui lòng chọn ít nhất một profile để sao lưu.', 'Please select at least one profile to back up.'), 'warning');
-                    return;
-                  }
-                  if (!backupPassword && !backupUnencryptedConfirm) {
-                    setBackupUnencryptedConfirm(true);
-                    return;
-                  }
-                  executeCreateBackup();
-                }}
-              >
-                {backupCreating ? t('Đang tạo sao lưu...', 'Creating backup...') : t('Tạo bản sao lưu', 'Create backup')}
-              </Button>
-            </>
-          }
-        >
-          <Field label={t('Chọn các profile cần sao lưu:', 'Select profiles to back up:')}>
-            <div className="cm-list-box">
-              {snapshot.profiles.map((p) => {
-                const checked = backupSelectedSet.has(p.id);
-                return (
-                  <label key={p.id} className="cm-list-item" style={{ cursor: 'pointer' }}>
-                    <span className="cm-row">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={(e) => {
-                          setBackupSelectedSet((prev) => {
-                            const next = new Set(prev);
-                            if (e.target.checked) next.add(p.id);
-                            else next.delete(p.id);
-                            return next;
-                          });
-                        }}
-                      />
-                      <span>{p.name}</span>
-                    </span>
-                    <span className="cm-muted-text">{p.id.slice(0, 8)}</span>
-                  </label>
-                );
-              })}
-            </div>
-          </Field>
-
-          <Field label={t('Thư mục / Tên file lưu trữ (Tùy chọn):', 'Target directory / File name (Optional):')} htmlFor="backup-dest-input">
-            <div className="cm-row">
-              <input
-                id="backup-dest-input"
-                type="text"
-                style={{ flex: 1 }}
-                value={backupDest}
-                onChange={(e) => setBackupDest(e.target.value)}
-                placeholder={t('Để trống sẽ lưu vào thư mục backups mặc định...', 'Leave empty to save into default backups folder...')}
-              />
-              <Button
-                variant="secondary"
-                onClick={async () => {
-                  const chosen = await savePath({
-                    filters: [{ name: t('Tệp sao lưu', 'Backup Files'), extensions: ['zip', 'camoubak'] }],
-                  });
-                  if (chosen) setBackupDest(chosen);
-                }}
-              >
-                {t('Chọn...', 'Browse...')}
-              </Button>
-            </div>
-          </Field>
-
-          <Field label={t('Mật khẩu mã hóa (Tùy chọn - Mã hóa AES-GCM an toàn):', 'Encryption password (Optional - Secure AES-GCM encryption):')} htmlFor="backup-pwd-input">
-            <input
-              id="backup-pwd-input"
-              type="password"
-              value={backupPassword}
-              onChange={(e) => {
-                setBackupPassword(e.target.value);
-                setBackupUnencryptedConfirm(false);
-              }}
-              placeholder={t('Nhập mật khẩu để bảo vệ cookie và phiên duyệt...', 'Enter password to protect cookies and sessions...')}
-            />
-          </Field>
-
-          {backupCreating ? (
-            <div className="cm-card" style={{ marginBottom: 12, padding: '10px 12px' }}>
-              <div style={{ fontSize: 12, marginBottom: 6, fontWeight: 600 }}>
-                {backupProgress?.phase === 'encrypting'
-                  ? t('Đang mã hóa bản sao lưu (AES-GCM)...', 'Encrypting backup archive (AES-GCM)...')
-                  : backupProgress && backupProgress.total > 0
-                    ? t(
-                        `Đang đóng gói profile ${backupProgress.current}/${backupProgress.total}${backupProgress.profile_name ? `: ${backupProgress.profile_name}` : ''} (${backupProgress.percent ?? Math.round((backupProgress.current / backupProgress.total) * 100)}%)`,
-                        `Packing profile ${backupProgress.current}/${backupProgress.total}${backupProgress.profile_name ? `: ${backupProgress.profile_name}` : ''} (${backupProgress.percent ?? Math.round((backupProgress.current / backupProgress.total) * 100)}%)`
-                      )
-                    : t('Đang chuẩn bị dữ liệu sao lưu...', 'Preparing backup data...')}
-              </div>
-              <progress
-                max={backupProgress && backupProgress.total > 0 ? 100 : undefined}
-                value={backupProgress && backupProgress.total > 0 ? (backupProgress.percent ?? Math.round((backupProgress.current / backupProgress.total) * 100)) : undefined}
-                style={{ width: '100%', height: 10, accentColor: 'var(--accent)' }}
-              />
-            </div>
-          ) : null}
-
-          <div className="cm-banner cm-banner-info">
-            <strong>{t('Lưu ý bảo mật:', 'Security note:')}</strong>{' '}
-            {t(
-              'Bản sao lưu chứa dữ liệu phiên duyệt web, cookie và thông tin proxy đã gán. Nếu đặt mật khẩu, file sẽ được mã hóa scrypt + AES-GCM an toàn. Nếu để trống mật khẩu, file sẽ được lưu ở dạng zip không mã hóa.',
-              'Backups contain browsing session data, cookies, and assigned proxy info. If password is set, the file is securely encrypted with scrypt + AES-GCM. If left empty, it will be saved as an unencrypted zip.'
-            )}
-          </div>
-
-          {backupUnencryptedConfirm ? (
-            <div className="cm-banner cm-banner-danger" style={{ marginTop: 12 }}>
-              <div style={{ marginBottom: 8 }}>
-                <strong>{t('CẢNH BÁO SAO LƯU KHÔNG MÃ HÓA:', 'UNENCRYPTED BACKUP WARNING:')}</strong>{' '}
-                {t(
-                  'Bạn chưa nhập mật khẩu mã hóa. Toàn bộ cookie, phiên đăng nhập và proxy sẽ được lưu ở dạng zip thông thường không được bảo vệ. Bạn có chắc chắn muốn tiếp tục?',
-                  'No encryption password entered. All cookies, login sessions, and proxies will be saved in an unprotected standard zip file. Are you sure you want to proceed?'
-                )}
-              </div>
-              <div className="cm-row">
-                <Button variant="danger" size="sm" loading={backupCreating} onClick={executeCreateBackup}>
-                  {t('Xác nhận tạo không mã hóa', 'Confirm create unencrypted')}
-                </Button>
-                <Button variant="secondary" size="sm" onClick={() => setBackupUnencryptedConfirm(false)}>
-                  {t('Quay lại nhập mật khẩu', 'Back to enter password')}
-                </Button>
-              </div>
-            </div>
-          ) : null}
-        </Modal>
+          onMessage={onMessage}
+        />
       ) : null}
 
       {/* Backup Inspect & Restore Dialog */}
       {restoreOpen ? (
-        <Modal
-          open={true}
-          busy={restoring || restoreInspecting}
-          title={t('Khôi phục Profile từ Sao lưu', 'Restore Profile from Backup')}
-          onClose={() => {
-            if (restoring || restoreInspecting) return;
-            restoreReqRef.current += 1;
+        <BackupInspectRestoreModal
+          mode="restore"
+          onClose={() => setRestoreOpen(false)}
+          onRestored={async () => {
             setRestoreOpen(false);
-            setRestoreConfirmMissing(false);
+            await onRefresh();
           }}
-          width={620}
-          footer={
-            <>
-              <Button
-                variant="secondary"
-                onClick={() => {
-                  restoreReqRef.current += 1;
-                  setRestoreOpen(false);
-                  setRestoreConfirmMissing(false);
-                }}
-                disabled={restoring || restoreInspecting}
-              >
-                {t('Đóng', 'Close')}
-              </Button>
-              <Button
-                variant="primary"
-                loading={restoring}
-                disabled={restoreInspecting}
-                onClick={async () => {
-                  const info = await handleInspectRestoreFile();
-                  if (!info) return;
-                  if (info.missing_versions && info.missing_versions.length > 0) {
-                    setRestoreConfirmMissing(true);
-                    return;
-                  }
-                  await executeRestoreBackup();
-                }}
-              >
-                {restoring ? t('Đang khôi phục...', 'Restoring...') : t('Khôi phục tất cả Profile', 'Restore all profiles')}
-              </Button>
-            </>
-          }
-        >
-          <Field label={t('Đường dẫn file sao lưu (.zip / .camoubak):', 'Backup file path (.zip / .camoubak):')} htmlFor="restore-path-input">
-            <div className="cm-row">
-              <input
-                id="restore-path-input"
-                type="text"
-                style={{ flex: 1 }}
-                value={restorePath}
-                disabled={restoring || restoreInspecting}
-                onChange={(e) => {
-                  restoreReqRef.current += 1;
-                  setRestorePath(e.target.value);
-                  setRestoreInspection(null);
-                  setRestoreConfirmMissing(false);
-                }}
-              />
-              <Button
-                variant="secondary"
-                disabled={restoring || restoreInspecting}
-                onClick={async () => {
-                  if (restoring || restoreInspecting) return;
-                  const chosen = await openPath({
-                    filters: [{ name: t('Tệp sao lưu', 'Backup Files'), extensions: ['zip', 'camoubak'] }],
-                  });
-                  if (chosen) {
-                    restoreReqRef.current += 1;
-                    setRestorePath(chosen);
-                    setRestoreInspection(null);
-                    setRestoreConfirmMissing(false);
-                    handleInspectRestoreFile(chosen);
-                  }
-                }}
-              >
-                {t('Chọn file...', 'Browse...')}
-              </Button>
-            </div>
-          </Field>
-
-          <Field label={t('Mật khẩu giải mã (nếu bản sao lưu có đặt mật khẩu):', 'Decryption password (if backup was password-protected):')} htmlFor="restore-pwd-input">
-            <input
-              id="restore-pwd-input"
-              type="password"
-              value={restorePassword}
-              disabled={restoring || restoreInspecting}
-              onChange={(e) => {
-                restoreReqRef.current += 1;
-                setRestorePassword(e.target.value);
-                setRestoreInspection(null);
-                setRestoreConfirmMissing(false);
-              }}
-              placeholder={t('Nhập mật khẩu nếu file đã được mã hóa...', 'Enter password if file is encrypted...')}
-            />
-          </Field>
-
-          <div className="cm-row" style={{ marginBottom: 12 }}>
-            <Button
-              variant="secondary"
-              loading={restoreInspecting}
-              disabled={restoring || restoreInspecting}
-              onClick={() => handleInspectRestoreFile()}
-            >
-              {restoreInspecting ? t('Đang kiểm tra...', 'Inspecting...') : t('Kiểm tra nội dung file', 'Inspect file contents')}
-            </Button>
-          </div>
-
-          {restoreInspection &&
-          (restoreInspection.warning ||
-            restoreInspection.compatibility_warning ||
-            (restoreInspection.missing_versions && restoreInspection.missing_versions.length > 0)) ? (
-            <div className="cm-banner cm-banner-danger" style={{ marginBottom: 12 }}>
-              {restoreInspection.warning ? <div>{restoreInspection.warning}</div> : null}
-              {restoreInspection.compatibility_warning ? (
-                <div>{restoreInspection.compatibility_warning}</div>
-              ) : null}
-              {restoreInspection.missing_versions && restoreInspection.missing_versions.length > 0 ? (
-                <div>
-                  {t('Phiên bản Camoufox chưa cài đặt trên máy: ', 'Camoufox versions not installed on this machine: ')}
-                  {restoreInspection.missing_versions.join(', ')}
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-
-          {restoreConfirmMissing && restoreInspection?.missing_versions ? (
-            <div className="cm-banner cm-banner-warning" style={{ marginBottom: 12 }}>
-              <div style={{ marginBottom: 8 }}>
-                {t('Bản sao lưu yêu cầu các phiên bản Camoufox chưa có trên máy này:', 'Backup requires Camoufox versions not yet present on this machine:')}{' '}
-                <strong>{restoreInspection.missing_versions.join(', ')}</strong>.{' '}
-                {t(
-                  'Khôi phục giữ nguyên phiên bản đã ghim; cần cài phiên bản tương ứng trước khi chạy profile. Bạn có muốn tiếp tục khôi phục?',
-                  'Restore preserves pinned versions; install the matching version before launching profiles. Do you want to continue restoring?'
-                )}
-              </div>
-              <div className="cm-row">
-                <Button
-                  variant="primary"
-                  size="sm"
-                  loading={restoring}
-                  disabled={restoreInspecting}
-                  onClick={() => {
-                    if (!restoreInspection) return;
-                    executeRestoreBackup();
-                  }}
-                >
-                  {t('Tiếp tục khôi phục', 'Continue restore')}
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={restoring || restoreInspecting}
-                  onClick={() => setRestoreConfirmMissing(false)}
-                >
-                  {t('Hủy', 'Cancel')}
-                </Button>
-              </div>
-            </div>
-          ) : null}
-
-          <Field label={t('Thông tin chi tiết bản sao lưu:', 'Backup details:')}>
-            <pre className="cm-code">
-              {restoreInspection
-                ? JSON.stringify(restoreInspection, null, 2)
-                : t('Chọn file và nhấn "Kiểm tra nội dung file" để xem thông tin chi tiết.', 'Select file and click "Inspect file contents" to view details.')}
-            </pre>
-          </Field>
-        </Modal>
+          onMessage={onMessage}
+        />
       ) : null}
 
       {/* Quick Help Dialog */}
@@ -2331,8 +2022,8 @@ export default function Profiles({
             <p style={{ margin: 0 }}>
               <strong>{t('Bắt đầu:', 'Getting started:')}</strong>{' '}
               {t(
-                'Vào Cài đặt - Phiên bản, kiểm tra và cài Camoufox trước khi chạy profile.',
-                'Go to Settings - Versions, check and install Camoufox before launching profiles.'
+                'Vào Cài đặt - Phiên bản, kiểm tra và cài Camoucat hoặc Camouwolf trước khi chạy profile.',
+                'Go to Settings - Versions, check and install Camoucat or Camouwolf before launching profiles.'
               )}
             </p>
             <div>
@@ -2347,15 +2038,15 @@ export default function Profiles({
                 </li>
                 <li>{t('Proxy an toàn: Kết nối fail-closed, không rò rỉ IP thật nếu proxy gặp sự cố.', 'Safe proxy: Fail-closed connection, no real IP leaks if proxy fails.')}</li>
                 <li>{t('Sao lưu & Khôi phục: Đóng gói dữ liệu trình duyệt, mã hóa AES-GCM với mật khẩu.', 'Backup & Restore: Package browser data, AES-GCM encrypted with password.')}</li>
-                <li>{t('Quản lý phiên bản: Ghim phiên bản Camoufox độc lập cho từng profile.', 'Version management: Pin Camoufox versions independently per profile.')}</li>
+                <li>{t('Quản lý phiên bản: Ghim phiên bản Camoucat / Camouwolf độc lập cho từng profile.', 'Version management: Pin Camoucat / Camouwolf versions independently per profile.')}</li>
                 <li>{t('Cập nhật dữ liệu fingerprint không thay đổi fingerprint đã lưu của profile cũ.', 'Updating fingerprint dataset does not alter existing profiles.')}</li>
               </ul>
             </div>
             <p style={{ margin: 0 }}>
               <strong>{t('Chuyển máy:', 'Migration:')}</strong>{' '}
               {t(
-                'Đóng profile, tạo bản sao lưu có mật khẩu, chuyển file sang máy mới, cài đúng phiên bản Camoufox đã ghim rồi khôi phục. Bản sao lưu không chứa browser binary.',
-                'Close profiles, create password-protected backup, move file to new machine, install matching pinned Camoufox version, then restore. Backups do not contain browser binaries.'
+                'Đóng profile, tạo bản sao lưu có mật khẩu, chuyển file sang máy mới, cài đúng phiên bản trình duyệt đã ghim rồi khôi phục. Bản sao lưu không chứa browser binary.',
+                'Close profiles, create password-protected backup, move file to new machine, install matching pinned browser version, then restore. Backups do not contain browser binaries.'
               )}
             </p>
             <p style={{ margin: 0 }}>

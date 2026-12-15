@@ -15,12 +15,19 @@ use std::{
 
 use crate::{
     bidi::BrowserSession,
+    engine::{
+        clean_display_path, engine_from_version_id, engine_of, engine_title, ENGINE_CAMOUCAT,
+        ENGINE_CAMOUWOLF,
+    },
     files::reject_link,
-    fingerprints::FingerprintService,
+    fingerprints::{
+        camouwolf_properties_schema, validate_camouwolf_voices, FingerprintService,
+        CAMOUWOLF_LAUNCHER_CARRIED_KEYS,
+    },
     ip_sync::{update_profile_ip, IpSync},
-    network::{BrowserProxy, Network},
-    store::{redact, safe_component, string, utcnow, Store},
-    versions::version_sort_key,
+    network::{Network, ProxyBridge},
+    store::{redact, safe_component, string, Store},
+    versions::sync_installed_versions,
 };
 
 #[cfg(test)]
@@ -43,14 +50,7 @@ const CAMOU_CHUNK_SIZE: usize = if cfg!(windows) { 2047 } else { 32767 };
 
 /// Strip Windows extended-length `\\?\` prefix for Gecko `nsIFile` / `-profile` CLI arguments.
 pub fn browser_path_string(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_owned()
-    } else {
-        raw.into_owned()
-    }
+    clean_display_path(path)
 }
 
 /// Normalize and validate a startup or bookmark URL, rejecting CLI option prefixes and unsupported schemes.
@@ -263,62 +263,93 @@ fn find_properties_json(executable_path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Validate and filter a Camoufox config map against the browser bundle's `properties.json`.
+/// Validate and filter a Camoucat or Camouwolf config map against the browser bundle's
+/// `properties.json` (falling back to bundled Camouwolf schema if absent).
 /// Strips unknown or removed keys (returning warnings) and fails closed on invalid types or malformed voices.
 pub fn validate_and_filter_config(
     config: &mut Map<String, Value>,
     executable_path: &Path,
 ) -> Result<Vec<String>> {
-    let prop_path = find_properties_json(executable_path).ok_or_else(|| {
-        anyhow!(
-            "Missing Camoufox properties.json beside executable '{}'",
-            executable_path.display()
-        )
-    })?;
-    reject_link(&prop_path)?;
-    let raw = fs::read(&prop_path)
-        .with_context(|| format!("Failed to read '{}'", prop_path.display()))?;
-    let prop_list: Vec<Value> = serde_json::from_slice(&raw)
-        .with_context(|| format!("Invalid JSON in '{}'", prop_path.display()))?;
+    validate_and_filter_config_for_engine(config, executable_path, ENGINE_CAMOUCAT)
+}
 
-    let mut schema: HashMap<String, (String, Option<String>)> =
-        HashMap::with_capacity(prop_list.len());
-    for item in prop_list {
-        if let Some(name) = item.get("property").and_then(Value::as_str) {
-            let ty = item
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("str")
-                .to_owned();
-            let removed = item
-                .get("removed")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            schema.insert(name.to_owned(), (ty, removed));
+pub fn validate_and_filter_config_for_engine(
+    config: &mut Map<String, Value>,
+    executable_path: &Path,
+    engine: &str,
+) -> Result<Vec<String>> {
+    let mut file_schema: Option<HashMap<String, (String, Option<String>)>> = None;
+    if let Some(prop_path) = find_properties_json(executable_path) {
+        reject_link(&prop_path)?;
+        let raw = fs::read(&prop_path)
+            .with_context(|| format!("Failed to read '{}'", prop_path.display()))?;
+        let prop_list: Vec<Value> = serde_json::from_slice(&raw)
+            .with_context(|| format!("Invalid JSON in '{}'", prop_path.display()))?;
+        let mut parsed = HashMap::with_capacity(prop_list.len());
+        for item in prop_list {
+            if let Some(name) = item.get("property").and_then(Value::as_str) {
+                let ty = item
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("str")
+                    .to_owned();
+                let removed = item
+                    .get("removed")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                parsed.insert(name.to_owned(), (ty, removed));
+            }
         }
+        file_schema = Some(parsed);
+    } else if engine != ENGINE_CAMOUWOLF {
+        return Err(anyhow!(
+            "Missing {} properties.json beside executable '{}'",
+            engine_title(engine),
+            executable_path.display()
+        ));
     }
+
+    let label = engine_title(engine);
+    let wolf_fallback = (engine == ENGINE_CAMOUWOLF && file_schema.is_none())
+        .then(camouwolf_properties_schema);
 
     let mut warnings = Vec::new();
     let keys: Vec<String> = config.keys().cloned().collect();
     for key in keys {
-        match schema.get(&key) {
+        let entry: Option<(&str, bool, Option<&str>)> = if let Some(ref fs_map) = file_schema {
+            fs_map
+                .get(&key)
+                .map(|(ty, rem)| (ty.as_str(), rem.is_some(), rem.as_deref()))
+        } else if let Some(fb) = wolf_fallback {
+            fb.get(&key)
+                .map(|spec| (spec.expected_type.as_str(), spec.removed, None))
+        } else {
+            None
+        };
+
+        match entry {
             None => {
                 config.remove(&key);
-                warnings.push(format!("Skipped unsupported Camoufox property '{key}'"));
+                warnings.push(format!("Skipped unsupported {label} property '{key}'"));
             }
-            Some((_, Some(removed_ver))) => {
+            Some((_, true, removed_ver)) => {
                 config.remove(&key);
-                warnings.push(format!(
-                    "Skipped deprecated Camoufox property '{key}' (removed in {removed_ver})"
-                ));
+                let suffix = removed_ver
+                    .map(|v| format!(" (removed in {v})"))
+                    .unwrap_or_default();
+                warnings.push(format!("Skipped deprecated {label} property '{key}'{suffix}"));
             }
-            Some((expected_type, None)) => {
+            Some((expected_type, false, _)) => {
                 let val = &config[&key];
                 if !check_property_type(val, expected_type) {
                     bail!("Invalid type for property '{key}': expected {expected_type}");
                 }
                 if key == "voices" {
-                    validate_voices_array(val)?;
+                    if engine == ENGINE_CAMOUWOLF {
+                        validate_camouwolf_voices(val)?;
+                    } else {
+                        validate_voices_array(val)?;
+                    }
                 }
             }
         }
@@ -511,9 +542,18 @@ pub fn resolve_search_engine(profile: Option<&Value>, settings: Option<&Value>) 
 }
 
 pub fn resolve_default_startup_url(profile: Option<&Value>, settings: Option<&Value>) -> String {
-    fn check_url(candidate: &str) -> Option<&str> {
+    fn check_url(candidate: &str) -> Option<String> {
         match normalize_and_validate_url(candidate) {
-            Ok(_) => Some(candidate),
+            Ok(normalized) => {
+                if candidate.contains("://")
+                    && !candidate.ends_with('/')
+                    && normalized == format!("{candidate}/")
+                {
+                    Some(candidate.to_owned())
+                } else {
+                    Some(normalized)
+                }
+            }
             Err(e) => {
                 eprintln!("Warning: Invalid default startup URL '{candidate}': {e}; falling back to https://duckduckgo.com");
                 None
@@ -535,8 +575,7 @@ pub fn resolve_default_startup_url(profile: Option<&Value>, settings: Option<&Va
                 .filter(|s| !s.is_empty())
                 .and_then(check_url)
         })
-        .unwrap_or("https://duckduckgo.com")
-        .to_string()
+        .unwrap_or_else(|| "https://duckduckgo.com".to_owned())
 }
 
 pub fn resolve_launch_args(valid_urls: &[String], default_startup_url: &str) -> Vec<String> {
@@ -599,7 +638,10 @@ pub fn prepare_xulstore_window(browser_dir: &Path, w: i64, h: i64, x: i64, y: i6
     main_window_obj.insert("screenY".to_string(), json!(y.to_string()));
     main_window_obj.insert("sizemode".to_string(), json!("normal"));
 
-    fs::write(&path, serde_json::to_string_pretty(&root)?)
+    let mut file = tempfile::NamedTempFile::new_in(browser_dir)?;
+    std::io::Write::write_all(&mut file, serde_json::to_string_pretty(&root)?.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(&path)
         .with_context(|| format!("Failed to write {}", path.display()))?;
 
     Ok(())
@@ -663,14 +705,19 @@ pub fn prepare_profile_user_chrome_css(browser_dir: &Path) -> Result<()> {
 }
 
 pub fn ensure_distribution_policies(exe_path: &Path, search_engine: &str) -> Result<()> {
+    use std::io::Write as _;
+
     let Some(exe_dir) = exe_path.parent() else {
         return Ok(());
     };
+    reject_link(exe_dir)?;
     let dist_dir = exe_dir.join("distribution");
     let policy_path = dist_dir.join("policies.json");
     if !dist_dir.exists() {
         fs::create_dir_all(&dist_dir)?;
     }
+    reject_link(&dist_dir)?;
+    reject_link(&policy_path)?;
     let mut root: Value = if policy_path.exists() {
         let content = fs::read_to_string(&policy_path).unwrap_or_else(|_| "{}".to_string());
         serde_json::from_str(&content).unwrap_or_else(|_| json!({}))
@@ -717,6 +764,20 @@ pub fn ensure_distribution_policies(exe_path: &Path, search_engine: &str) -> Res
                 "Method": "GET",
                 "Alias": "@bing",
                 "Description": "Bing Search"
+            },
+            {
+                "Name": "Brave",
+                "URLTemplate": "https://search.brave.com/search?q={searchTerms}",
+                "Method": "GET",
+                "Alias": "@brave",
+                "Description": "Brave Search"
+            },
+            {
+                "Name": "Ecosia",
+                "URLTemplate": "https://www.ecosia.org/search?q={searchTerms}",
+                "Method": "GET",
+                "Alias": "@ecosia",
+                "Description": "Ecosia Search"
             }
         ]
     });
@@ -729,7 +790,11 @@ pub fn ensure_distribution_policies(exe_path: &Path, search_engine: &str) -> Res
         }
     }
 
-    let _ = fs::write(&policy_path, serde_json::to_string_pretty(&root)?);
+    let mut file = tempfile::NamedTempFile::new_in(&dist_dir)?;
+    file.write_all(serde_json::to_string_pretty(&root)?.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(&policy_path)
+        .with_context(|| format!("Failed to write {}", policy_path.display()))?;
     Ok(())
 }
 
@@ -922,7 +987,6 @@ fn verify_bookmark_sync_state(places_path: &Path, expected_bookmarks: &[Value]) 
     let conn = match rusqlite::Connection::open_with_flags(
         places_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-            | rusqlite::OpenFlags::SQLITE_OPEN_URI
             | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) {
         Ok(c) => c,
@@ -1022,50 +1086,101 @@ fn verify_bookmark_sync_state(places_path: &Path, expected_bookmarks: &[Value]) 
     }
 }
 
-/// Resolve the Firefox major version from `version.json`, `application.ini`, or fallback version tag.
-pub fn resolve_browser_major(executable_path: &Path, fallback_id: &str) -> u32 {
+/// Resolve `(major, full_version)` from `version.json`, `application.ini` (Camoucat), or fallback version tag.
+pub fn resolve_browser_version_info(
+    executable_path: &Path,
+    fallback_id: &str,
+    engine: &str,
+) -> (u32, String) {
     static NUM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+").expect("static regex"));
+    let default_major = if engine == ENGINE_CAMOUWOLF { 158 } else { 159 };
+
     if let Some(parent) = executable_path.parent() {
         let ver_json = parent.join("version.json");
         if let Ok(raw) = fs::read_to_string(&ver_json) {
             if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                if let Some(ver) = val.get("version").and_then(Value::as_str) {
-                    if let Some(m) = NUM_RE.find(ver) {
-                        if let Ok(major) = m.as_str().parse::<u32>() {
-                            return major;
-                        }
-                    }
+                let milestone = val
+                    .get("milestone")
+                    .and_then(Value::as_u64)
+                    .filter(|&m| m > 0)
+                    .map(|m| m as u32);
+                let version_str = val
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let parsed_major = milestone.or_else(|| {
+                    version_str
+                        .and_then(|v| NUM_RE.find(v))
+                        .and_then(|m| m.as_str().parse::<u32>().ok())
+                        .filter(|&m| m > 0)
+                });
+                if let Some(major) = parsed_major {
+                    let full = version_str
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("{major}.0.0.0"));
+                    return (major, full);
                 }
             }
         }
-        let app_ini = parent.join("application.ini");
-        if let Ok(raw) = fs::read_to_string(&app_ini) {
-            for line in raw.lines() {
-                if let Some(ver) = line.strip_prefix("Version=") {
-                    if let Some(m) = NUM_RE.find(ver.trim()) {
-                        if let Ok(major) = m.as_str().parse::<u32>() {
-                            return major;
+        if engine != ENGINE_CAMOUWOLF {
+            let app_ini = parent.join("application.ini");
+            if let Ok(raw) = fs::read_to_string(&app_ini) {
+                for line in raw.lines() {
+                    if let Some(ver) = line.strip_prefix("Version=") {
+                        let trimmed = ver.trim();
+                        if let Some(m) = NUM_RE.find(trimmed) {
+                            if let Ok(major) = m.as_str().parse::<u32>() {
+                                return (major, trimmed.to_owned());
+                            }
                         }
                     }
                 }
             }
         }
     }
-    NUM_RE
-        .find(fallback_id)
+
+    let clean = crate::engine::strip_engine_prefix(fallback_id).trim_start_matches(['v', 'V']);
+    let major = NUM_RE
+        .find(clean)
         .and_then(|m| m.as_str().parse::<u32>().ok())
-        .unwrap_or(135)
+        .filter(|&n| n > 0)
+        .unwrap_or(default_major);
+    let base = clean.split('-').next().unwrap_or("").trim();
+    let full = if base.split('.').count() >= 4 {
+        base.to_owned()
+    } else {
+        format!("{major}.0.0.0")
+    };
+    (major, full)
 }
 
-fn extract_ua_major(config: &Map<String, Value>) -> Option<u32> {
+/// Resolve the browser major version from `version.json`, `application.ini`, or fallback version tag.
+pub fn resolve_browser_major(executable_path: &Path, fallback_id: &str) -> u32 {
+    resolve_browser_version_info(
+        executable_path,
+        fallback_id,
+        engine_from_version_id(fallback_id),
+    )
+    .0
+}
+
+fn extract_ua_major(config: &Map<String, Value>, engine: &str) -> Option<u32> {
     static FF_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"Firefox/(\d+)").expect("static regex"));
+    static CHROME_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"Chrome/(\d+)").expect("static regex"));
     let ua = config.get("navigator.userAgent")?.as_str()?;
-    let caps = FF_RE.captures(ua)?;
+    let re = if engine == ENGINE_CAMOUWOLF {
+        &*CHROME_RE
+    } else {
+        &*FF_RE
+    };
+    let caps = re.captures(ua)?;
     caps.get(1)?.as_str().parse::<u32>().ok()
 }
 
-fn validate_executable_bundle(exe_path: &Path) -> Result<PathBuf> {
+pub fn validate_executable_bundle(exe_path: &Path, engine: &str) -> Result<PathBuf> {
     reject_link(exe_path)?;
     if !exe_path.is_file() {
         bail!("Browser executable '{}' does not exist", exe_path.display());
@@ -1074,7 +1189,7 @@ fn validate_executable_bundle(exe_path: &Path) -> Result<PathBuf> {
         .parent()
         .ok_or_else(|| anyhow!("Browser executable has no parent directory"))?;
     reject_link(parent)?;
-    if find_properties_json(exe_path).is_none() {
+    if engine == ENGINE_CAMOUCAT && find_properties_json(exe_path).is_none() {
         bail!(
             "Browser bundle at '{}' is missing properties.json",
             parent.display()
@@ -1083,87 +1198,270 @@ fn validate_executable_bundle(exe_path: &Path) -> Result<PathBuf> {
     Ok(exe_path.canonicalize()?)
 }
 
-fn find_exe_in_dir(dir: &Path) -> Option<PathBuf> {
-    let direct = dir.join("camoufox.exe");
-    if direct.is_file() {
-        return Some(direct);
-    }
-    let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            let nested = path.join("camoufox.exe");
-            if nested.is_file() {
-                return Some(nested);
-            }
-        }
-    }
-    None
+fn discover_installed_versions(store: &Store) -> Result<Vec<Value>> {
+    sync_installed_versions(store)
 }
 
-fn discover_installed_versions(store: &Store) -> Result<Vec<Value>> {
-    if store.versions_dir.exists() {
-        let existing: HashMap<String, Value> = store
-            .list("versions")?
-            .into_iter()
-            .filter_map(|v| {
-                let id = string(&v, "id").to_owned();
-                if id.is_empty() { None } else { Some((id, v)) }
-            })
-            .collect();
+pub fn prepare_chromium_bookmarks(browser_dir: &Path, bookmarks: &[Value]) -> Result<()> {
+    use std::io::{Read as _, Write as _};
 
-        if let Ok(entries) = fs::read_dir(&store.versions_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') || reject_link(&path).is_err() || !path.is_dir() {
-                    continue;
-                }
-                if safe_component(&name).is_err() {
-                    continue;
-                }
-                if let Some(record) = existing.get(&name) {
-                    if Path::new(string(record, "path")).is_file() {
-                        continue;
-                    }
-                }
-                if let Some(exe_path) = find_exe_in_dir(&path) {
-                    if validate_executable_bundle(&exe_path).is_ok() {
-                        let ver_file = exe_path.parent().unwrap_or(&path).join("version.json");
-                        let ver_info: Value = fs::read_to_string(&ver_file)
-                            .ok()
-                            .and_then(|s| serde_json::from_str(&s).ok())
-                            .unwrap_or_else(|| json!({}));
-                        let ver_label = ver_info
-                            .get("build")
-                            .and_then(Value::as_str)
-                            .or_else(|| ver_info.get("version").and_then(Value::as_str))
-                            .unwrap_or(&name);
-                        let record = json!({
-                            "id": name,
-                            "name": format!("Camoufox {ver_label}"),
-                            "path": browser_path_string(&exe_path),
-                            "release_url": "",
-                            "installed_at": utcnow(),
-                            "status": "installed"
-                        });
-                        let _ = store.put("versions", record);
-                    }
-                }
+    reject_link(browser_dir)?;
+    let default_dir = browser_dir.join("Default");
+    reject_link(&default_dir)?;
+    fs::create_dir_all(&default_dir)?;
+    let path = default_dir.join("Bookmarks");
+    reject_link(&path)?;
+
+    let clean_bms = clean_managed_bookmarks(bookmarks)?;
+    if clean_bms.is_empty() && !path.exists() {
+        return Ok(());
+    }
+
+    let mut root: Value = if path.is_file() {
+        let mut text = String::new();
+        fs::File::open(&path)?
+            .take(4 * 1024 * 1024 + 1)
+            .read_to_string(&mut text)?;
+        if text.len() > 4 * 1024 * 1024 {
+            bail!("Chromium Bookmarks file exceeds 4 MiB");
+        }
+        serde_json::from_str(&text).unwrap_or_else(|_| json!({}))
+    } else {
+        json!({})
+    };
+
+    if !root.is_object() {
+        root = json!({});
+    }
+
+    fn max_id(node: &Value) -> u64 {
+        let mut best = node
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        if let Some(children) = node.get("children").and_then(Value::as_array) {
+            for child in children {
+                best = best.max(max_id(child));
             }
+        }
+        best
+    }
+
+    let root_obj = root.as_object_mut().expect("object root");
+    root_obj.insert("version".into(), json!(1));
+    root_obj.insert("checksum".into(), json!(""));
+    let roots_val = root_obj.entry("roots").or_insert_with(|| json!({}));
+    if !roots_val.is_object() {
+        *roots_val = json!({});
+    }
+    let roots_obj = roots_val.as_object_mut().expect("roots object");
+    for (key, def_id, def_name, def_guid) in [
+        (
+            "bookmark_bar",
+            "1",
+            "Bookmarks bar",
+            "0bc5d13f-2cba-5d74-951f-3f233fe6c908",
+        ),
+        (
+            "other",
+            "2",
+            "Other bookmarks",
+            "82b081ec-3dd3-529c-8475-ab6c344590dd",
+        ),
+        (
+            "synced",
+            "3",
+            "Mobile bookmarks",
+            "4cf2e351-0e85-532b-bb37-df045d8f8d2f",
+        ),
+    ] {
+        let entry = roots_obj.entry(key).or_insert_with(|| {
+            json!({
+                "children": [],
+                "date_added": "0",
+                "date_last_used": "0",
+                "date_modified": "0",
+                "guid": def_guid,
+                "id": def_id,
+                "name": def_name,
+                "type": "folder"
+            })
+        });
+        if !entry.is_object() {
+            *entry = json!({
+                "children": [],
+                "date_added": "0",
+                "date_last_used": "0",
+                "date_modified": "0",
+                "guid": def_guid,
+                "id": def_id,
+                "name": def_name,
+                "type": "folder"
+            });
         }
     }
 
-    let mut valid: Vec<Value> = store
-        .list("versions")?
-        .into_iter()
-        .filter(|r| {
-            let p = Path::new(string(r, "path"));
-            validate_executable_bundle(p).is_ok()
-        })
-        .collect();
-    valid.sort_by(|a, b| version_sort_key(b).cmp(&version_sort_key(a)));
-    Ok(valid)
+    let mut next_id = 3u64
+        .max(max_id(&roots_obj["bookmark_bar"]))
+        .max(max_id(&roots_obj["other"]))
+        .max(max_id(&roots_obj["synced"]))
+        + 1;
+
+    let bar_obj = roots_obj
+        .get_mut("bookmark_bar")
+        .and_then(Value::as_object_mut)
+        .expect("bookmark_bar object");
+    let children_val = bar_obj.entry("children").or_insert_with(|| json!([]));
+    if !children_val.is_array() {
+        *children_val = json!([]);
+    }
+    let children = children_val.as_array_mut().expect("children array");
+    children.retain(|item| {
+        !(item.get("type").and_then(Value::as_str) == Some("folder")
+            && item.get("name").and_then(Value::as_str) == Some("CamouManager"))
+    });
+
+    if !clean_bms.is_empty() {
+        let chrome_now = ((chrono::Utc::now().timestamp().max(0) as u64) + 11_644_473_600)
+            * 1_000_000;
+        let ts_str = chrome_now.to_string();
+        let folder_id = next_id.to_string();
+        next_id += 1;
+
+        let mut folder_children = Vec::with_capacity(clean_bms.len());
+        for bm in &clean_bms {
+            let id_str = next_id.to_string();
+            next_id += 1;
+            folder_children.push(json!({
+                "date_added": ts_str,
+                "date_last_used": "0",
+                "guid": uuid::Uuid::new_v4().to_string(),
+                "id": id_str,
+                "name": string(bm, "title"),
+                "type": "url",
+                "url": string(bm, "url")
+            }));
+        }
+
+        children.push(json!({
+            "children": folder_children,
+            "date_added": ts_str,
+            "date_last_used": "0",
+            "date_modified": ts_str,
+            "guid": uuid::Uuid::new_v4().to_string(),
+            "id": folder_id,
+            "name": "CamouManager",
+            "type": "folder"
+        }));
+    }
+
+    let mut file = tempfile::NamedTempFile::new_in(&default_dir)?;
+    file.write_all(serde_json::to_string_pretty(&root)?.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(&path)?;
+    Ok(())
+}
+
+pub fn prepare_chromium_preferences(browser_dir: &Path, has_bookmarks: bool) -> Result<()> {
+    use std::io::{Read as _, Write as _};
+
+    if !has_bookmarks {
+        return Ok(());
+    }
+    reject_link(browser_dir)?;
+    let default_dir = browser_dir.join("Default");
+    reject_link(&default_dir)?;
+    fs::create_dir_all(&default_dir)?;
+    let path = default_dir.join("Preferences");
+    reject_link(&path)?;
+
+    let mut root: Value = if path.is_file() {
+        let mut text = String::new();
+        fs::File::open(&path)?
+            .take(4 * 1024 * 1024 + 1)
+            .read_to_string(&mut text)?;
+        if text.len() > 4 * 1024 * 1024 {
+            bail!("Chromium Preferences file exceeds 4 MiB");
+        }
+        serde_json::from_str(&text).unwrap_or_else(|_| json!({}))
+    } else {
+        json!({})
+    };
+
+    if !root.is_object() {
+        root = json!({});
+    }
+    let root_obj = root.as_object_mut().expect("preferences object");
+    let bm_bar = root_obj.entry("bookmark_bar").or_insert_with(|| json!({}));
+    if !bm_bar.is_object() {
+        *bm_bar = json!({});
+    }
+    bm_bar
+        .as_object_mut()
+        .expect("bookmark_bar object")
+        .insert("show_on_all_tabs".into(), json!(true));
+
+    let mut file = tempfile::NamedTempFile::new_in(&default_dir)?;
+    file.write_all(serde_json::to_string_pretty(&root)?.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(&path)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_camouwolf_launch_args(
+    browser_dir: &Path,
+    win_w: i64,
+    win_h: i64,
+    win_x: i64,
+    win_y: i64,
+    intl_lang: &str,
+    accept_langs_csv: &str,
+    headless: bool,
+    proxy: Option<&crate::network::CamouwolfProxy>,
+    addon_paths: &[String],
+    valid_urls: &[String],
+    default_startup_url: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        format!("--user-data-dir={}", browser_path_string(browser_dir)),
+        "--no-first-run".to_owned(),
+        "--no-default-browser-check".to_owned(),
+        "--disable-background-networking".to_owned(),
+        "--disable-component-update".to_owned(),
+        "--disable-domain-reliability".to_owned(),
+        "--metrics-recording-only".to_owned(),
+        "--disable-breakpad".to_owned(),
+        "--disable-blink-features=AutomationControlled".to_owned(),
+        format!("--window-size={win_w},{win_h}"),
+        format!("--window-position={win_x},{win_y}"),
+    ];
+    if !intl_lang.trim().is_empty() {
+        args.push(format!("--lang={}", intl_lang.trim()));
+    }
+    if !accept_langs_csv.trim().is_empty() {
+        args.push(format!("--accept-lang={}", accept_langs_csv.trim()));
+    }
+    if headless {
+        args.push("--headless=new".to_owned());
+    }
+    if let Some(px) = proxy {
+        args.push(format!("--proxy-server={}", px.proxy_server));
+        if px.disable_non_proxied_udp {
+            args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_owned());
+        }
+    }
+    if !addon_paths.is_empty() {
+        args.push(format!("--load-extension={}", addon_paths.join(",")));
+        args.push("--disable-features=DisableLoadExtensionCommandLineSwitch".to_owned());
+    }
+    if valid_urls.is_empty() {
+        args.push(default_startup_url.to_owned());
+    } else {
+        args.extend(valid_urls.iter().cloned());
+    }
+    args
 }
 
 #[cfg(windows)]
@@ -1250,34 +1548,44 @@ impl ProcessJob {
     }
 
     pub(crate) fn pids(&self) -> Vec<u32> {
-        use windows_sys::Win32::System::JobObjects::{
-            JobObjectBasicProcessIdList, QueryInformationJobObject,
-            JOBOBJECT_BASIC_PROCESS_ID_LIST,
+        use windows_sys::Win32::{
+            Foundation::{GetLastError, ERROR_MORE_DATA},
+            System::JobObjects::{
+                JobObjectBasicProcessIdList, QueryInformationJobObject,
+                JOBOBJECT_BASIC_PROCESS_ID_LIST,
+            },
         };
-        #[repr(C)]
-        struct PidListBuffer {
-            header: JOBOBJECT_BASIC_PROCESS_ID_LIST,
-            extra: [usize; 255],
-        }
         unsafe {
-            let mut buf: PidListBuffer = std::mem::zeroed();
-            let ok = QueryInformationJobObject(
-                self.0 as _,
-                JobObjectBasicProcessIdList,
-                &mut buf as *mut _ as *mut _,
-                std::mem::size_of_val(&buf) as u32,
-                std::ptr::null_mut(),
-            );
-            if ok == 0 {
+            let header_size = std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+            let usize_size = std::mem::size_of::<usize>();
+            let mut capacity = 256usize;
+            loop {
+                let total_bytes = header_size + capacity.saturating_sub(1) * usize_size;
+                let word_count = total_bytes.div_ceil(usize_size);
+                let mut raw = vec![0usize; word_count];
+                let ok = QueryInformationJobObject(
+                    self.0 as _,
+                    JobObjectBasicProcessIdList,
+                    raw.as_mut_ptr() as *mut _,
+                    (word_count * usize_size) as u32,
+                    std::ptr::null_mut(),
+                );
+                if ok != 0 {
+                    let list = &*(raw.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST);
+                    let count = (list.NumberOfProcessIdsInList as usize).min(capacity);
+                    let ptr = std::ptr::addr_of!(list.ProcessIdList[0]);
+                    return std::slice::from_raw_parts(ptr, count)
+                        .iter()
+                        .filter_map(|&pid| u32::try_from(pid).ok())
+                        .filter(|&pid| pid != 0)
+                        .collect();
+                }
+                if GetLastError() == ERROR_MORE_DATA && capacity < 4096 {
+                    capacity = (capacity * 2).min(4096);
+                    continue;
+                }
                 return Vec::new();
             }
-            let count = (buf.header.NumberOfProcessIdsInList as usize).min(256);
-            let ptr = std::ptr::addr_of!(buf.header.ProcessIdList[0]);
-            std::slice::from_raw_parts(ptr, count)
-                .iter()
-                .filter_map(|&pid| u32::try_from(pid).ok())
-                .filter(|&pid| pid != 0)
-                .collect()
         }
     }
 
@@ -1368,7 +1676,7 @@ struct ProfileSession {
     child: Option<Child>,
     #[cfg(windows)]
     job: Option<ProcessJob>,
-    bridge: Option<BrowserProxy>,
+    bridge: Option<ProxyBridge>,
     driver: Option<BrowserSession>,
     ip_sync: Option<IpSync>,
     pid: Option<u32>,
@@ -1471,15 +1779,16 @@ impl ProfileSession {
         self.last_cpu_sample = None;
         self.last_cpu_percent = 0.0;
 
-        if self.state == "running" || self.state == "starting" || self.state == "stopping" {
-            if !self.stopping && (self.state == "starting" || exit_code.is_some_and(|code| code != 0)) {
+        let was_starting = self.state == "starting";
+        if self.state == "running" || was_starting || self.state == "stopping" {
+            if !self.stopping && (was_starting || exit_code.is_some_and(|code| code != 0)) {
                 let tail = self.stderr_tail.lock().trim().to_owned();
                 self.state = "error".into();
                 self.error = if !tail.is_empty() {
                     redact(&tail)
                 } else if !self.error.is_empty() {
                     self.error.clone()
-                } else if self.state == "starting" {
+                } else if was_starting {
                     "Browser exited unexpectedly during startup".to_owned()
                 } else {
                     format!(
@@ -1552,7 +1861,7 @@ impl ProfileSession {
         let windows_notified = 0usize;
 
         if windows_notified > 0 {
-            Duration::from_millis(3000)
+            Duration::from_secs(5)
         } else {
             Duration::from_millis(350)
         }
@@ -1608,6 +1917,52 @@ pub struct Runtime {
     sessions: Mutex<HashMap<String, ProfileSession>>,
 }
 
+fn append_stderr_line(guard: &mut String, trimmed: &str) {
+    if trimmed.is_empty() {
+        return;
+    }
+    if guard.len() > 2048 {
+        let mut cut = 1024.min(guard.len());
+        while cut < guard.len() && !guard.is_char_boundary(cut) {
+            cut += 1;
+        }
+        guard.drain(..cut);
+    }
+    if !guard.is_empty() {
+        guard.push('\n');
+    }
+    guard.push_str(trimmed);
+}
+
+fn spawn_stderr_reader(
+    stderr: std::process::ChildStderr,
+    tail_clone: Arc<Mutex<String>>,
+    debug_endpoint: Option<Arc<Mutex<Option<url::Url>>>>,
+) {
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if let Some(ep) = &debug_endpoint {
+                        if let Some(endpoint) = BrowserSession::endpoint(trimmed) {
+                            *ep.lock() = Some(endpoint);
+                        }
+                    }
+                    if !trimmed.is_empty() {
+                        let mut guard = tail_clone.lock();
+                        append_stderr_line(&mut guard, trimmed);
+                    }
+                }
+            }
+        }
+    });
+}
+
 impl Runtime {
     #[cfg(test)]
     pub(crate) fn mark_starting_for_test(&self, id: &str) {
@@ -1656,6 +2011,9 @@ impl Runtime {
             .get("profiles", id)?
             .ok_or_else(|| anyhow!("Profile '{id}' not found"))?;
         let profile_name = string(&profile, "name").to_owned();
+        let profile_engine = engine_of(&profile).to_owned();
+        let is_camouwolf = profile_engine == ENGINE_CAMOUWOLF;
+        let engine_name = engine_title(&profile_engine);
 
         // Duplicate launch guard (must not overwrite active running session)
         if self.is_running(id) {
@@ -1681,7 +2039,7 @@ impl Runtime {
                 sessions.insert(id.to_owned(), ProfileSession::new_starting());
             }
 
-            // 2. Resolve and permanently pin Camoufox browser version
+            // 2. Resolve and permanently pin engine-compatible browser version
             let installed = discover_installed_versions(&self.store)?;
             let mut version_id = string(&profile, "browser_version").trim().to_owned();
             let mut profile_dirty = false;
@@ -1700,30 +2058,41 @@ impl Runtime {
                     .ok_or_else(|| {
                         anyhow!("Pinned browser version '{version_id}' is not installed")
                     })?;
+                let ver_engine = engine_of(&ver_record);
+                if ver_engine != profile_engine {
+                    bail!(
+                        "Pinned browser version '{version_id}' belongs to {} and cannot launch {engine_name} profile '{profile_name}'",
+                        engine_title(ver_engine)
+                    );
+                }
                 let candidate = PathBuf::from(string(&ver_record, "path"));
-                validate_executable_bundle(&candidate).with_context(|| {
+                validate_executable_bundle(&candidate, &profile_engine).with_context(|| {
                     format!("Pinned browser version '{version_id}' is not installed")
                 })?
             } else {
-                let chosen = installed.first().ok_or_else(|| {
-                    anyhow!("No Camoufox browser version found. Please install a version first.")
-                })?;
+                let chosen = installed
+                    .iter()
+                    .find(|v| engine_of(v) == profile_engine)
+                    .ok_or_else(|| {
+                        anyhow!("No {engine_name} browser version found. Please install a version first.")
+                    })?;
                 version_id = string(chosen, "id").to_owned();
                 let candidate = PathBuf::from(string(chosen, "path"));
-                let validated = validate_executable_bundle(&candidate)?;
+                let validated = validate_executable_bundle(&candidate, &profile_engine)?;
                 profile["browser_version"] = Value::String(version_id.clone());
                 profile_dirty = true;
                 let _ = self.store.log(
                     "INFO",
-                    &format!("Pinned profile '{profile_name}' to browser version {version_id}"),
+                    &format!("Pinned profile '{profile_name}' to {engine_name} version {version_id}"),
                     id,
                 );
                 validated
             };
 
-            let actual_major = resolve_browser_major(&exe_path, &version_id);
+            let (actual_major, actual_full) =
+                resolve_browser_version_info(&exe_path, &version_id, &profile_engine);
 
-            // 3. Ensure persistent fingerprint exists and aligns with pinned browser major
+            // 3. Ensure persistent fingerprint exists and aligns with pinned browser version
             if profile
                 .get("fingerprint")
                 .and_then(Value::as_object)
@@ -1733,9 +2102,20 @@ impl Runtime {
                 profile_dirty = true;
             }
             if let Some(fp_obj) = profile.get("fingerprint").and_then(Value::as_object) {
-                if extract_ua_major(fp_obj) != Some(actual_major) {
-                    self.fingerprints
-                        .retarget_version(&mut profile["fingerprint"], actual_major)?;
+                let ua_mismatch = extract_ua_major(fp_obj, &profile_engine) != Some(actual_major);
+                let uad_mismatch = is_camouwolf
+                    && fp_obj
+                        .get("userAgentData.uaFullVersion")
+                        .and_then(Value::as_str)
+                        != Some(actual_full.as_str());
+                if ua_mismatch || uad_mismatch {
+                    self.fingerprints.retarget_version_for_engine(
+                        &mut profile["fingerprint"],
+                        actual_major,
+                        Some(&actual_full),
+                        &profile_engine,
+                        Some(&exe_path),
+                    )?;
                     profile_dirty = true;
                 }
             }
@@ -1744,7 +2124,7 @@ impl Runtime {
                     crate::fingerprints::ensure_window_dimensions(fp_obj);
                     profile_dirty = true;
                 }
-                if !fp_obj.contains_key("headers.User-Agent") {
+                if !is_camouwolf && !fp_obj.contains_key("headers.User-Agent") {
                     if let Some(ua) = fp_obj.get("navigator.userAgent").and_then(Value::as_str) {
                         fp_obj.insert("headers.User-Agent".into(), json!(ua));
                         profile_dirty = true;
@@ -1754,7 +2134,8 @@ impl Runtime {
 
             // 4. Proxy preflight check (fail closed) and proxy bridge acquisition
             let proxy_id = string(&profile, "proxy_id").trim().to_owned();
-            let mut browser_proxy: Option<BrowserProxy> = None;
+            let mut camoucat_proxy: Option<crate::network::BrowserProxy> = None;
+            let mut camouwolf_proxy: Option<crate::network::CamouwolfProxy> = None;
 
             if !proxy_id.is_empty() {
                 let proxy = self
@@ -1776,18 +2157,30 @@ impl Runtime {
                     preflight_ip = string(&check, "ip").to_owned();
                     profile["location"].clone()
                 } else {
-                    let detected = self.network.detect(Some(&proxy)).context("Preflight proxy location check failed")?;
+                    let detected = self
+                        .network
+                        .detect(Some(&proxy))
+                        .context("Preflight proxy location check failed")?;
                     preflight_ip = string(&detected, "ip").to_owned();
                     detected
                 };
                 location["ip"] = json!(preflight_ip);
                 if location != profile["location"] {
-                    self.fingerprints.apply_location(&mut profile["fingerprint"], &location)?;
+                    self.fingerprints.apply_location_for_engine(
+                        &mut profile["fingerprint"],
+                        &location,
+                        &profile_engine,
+                        Some(&exe_path),
+                    )?;
                     profile["location"] = location;
                     profile_dirty = true;
                 }
                 profile_dirty |= update_profile_ip(&mut profile, &preflight_ip)?;
-                browser_proxy = Some(self.network.browser_proxy(&proxy)?);
+                if is_camouwolf {
+                    camouwolf_proxy = Some(self.network.browser_proxy_for_camouwolf(&proxy)?);
+                } else {
+                    camoucat_proxy = Some(self.network.browser_proxy(&proxy)?);
+                }
             }
 
             if profile_dirty {
@@ -1805,7 +2198,6 @@ impl Runtime {
                 }
             }
 
-
             // 5. Prepare persistent profile directories and clean stale crash locks
             let profile_dir = self.store.profile_dir(id)?;
             reject_link(&profile_dir)?;
@@ -1816,14 +2208,19 @@ impl Runtime {
             fs::create_dir_all(&browser_dir)?;
             fs::create_dir_all(&addons_dir)?;
 
-            for stale_lock in ["parent.lock", "lock", ".parentlock", ".startup-incomplete"] {
+            let stale_locks: &[&str] = if is_camouwolf {
+                &["SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile"]
+            } else {
+                &["parent.lock", "lock", ".parentlock", ".startup-incomplete"]
+            };
+            for stale_lock in stale_locks {
                 let lock_path = browser_dir.join(stale_lock);
                 if lock_path.exists() {
                     let _ = fs::remove_file(&lock_path);
                 }
             }
 
-            // 6. Validate and resolve managed extensions & bookmark synchronizer WebExtension
+            // 6. Validate and resolve managed extensions & bookmarks
             let mut warnings: Vec<String> = Vec::new();
             let mut addon_paths: Vec<String> = Vec::new();
             let addons_canonical = addons_dir.canonicalize()?;
@@ -1881,84 +2278,9 @@ impl Runtime {
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let clean_bms = clean_managed_bookmarks(bookmarks_slice)?;
-            let bm_addon_dir = prepare_bookmark_addon(&profile_dir, bookmarks_slice)
-                .context("Bookmark addon preparation failed")?;
-            addon_paths.push(browser_path_string(&bm_addon_dir));
-            let ip_sync = if browser_proxy.is_some() {
-                let endpoints = self.network.egress_urls();
-                let sync = IpSync::prepare(&profile_dir, &endpoints, &browser_proxy.as_ref().unwrap().prefs)?;
-                Some(sync)
-            } else { None };
-            // 7. Build and validate Camoufox config + startup preferences
-            let mut launch_fp = profile
-                .get("fingerprint")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            if let Some(location) = profile.get("location").filter(|l| l.is_object()) {
-                let has_loc = ["ip", "country", "timezone", "locale"]
-                    .iter()
-                    .any(|k| !string(location, k).is_empty())
-                    || location.get("latitude").is_some_and(|v| !v.is_null())
-                    || location.get("longitude").is_some_and(|v| !v.is_null());
-                if has_loc {
-                    self.fingerprints.apply_location(&mut launch_fp, location)?;
-                }
-            }
-
-            let mut config_map = launch_fp
-                .as_object()
-                .cloned()
-                .ok_or_else(|| anyhow!("Profile fingerprint must be a JSON object"))?;
-            crate::fingerprints::ensure_window_dimensions(&mut config_map);
-            if !config_map.contains_key("headers.User-Agent") {
-                if let Some(ua) = config_map.get("navigator.userAgent").and_then(Value::as_str) {
-                    config_map.insert("headers.User-Agent".into(), json!(ua));
-                }
-            }
-            if browser_proxy.is_some() {
-                // Camoufox spoofing forces default-route UDP discovery and fabricates unusable ICE.
-                config_map.remove("webrtc:ipv4");
-                config_map.remove("webrtc:ipv6");
-            }
-            let (host_w, host_h) = host_work_area();
-            adapt_window_to_host(&mut config_map, host_w, host_h);
-
-
-            config_map.remove("webGl2Enabled");
-            config_map
-                .entry("voices:blockIfNotDefined".to_owned())
-                .or_insert(Value::Bool(true));
-            config_map.insert(
-                "addons".into(),
-                Value::Array(addon_paths.into_iter().map(Value::String).collect()),
-            );
-
             let search_engine = resolve_search_engine(Some(&profile), Some(&settings));
             let default_startup_url = resolve_default_startup_url(Some(&profile), Some(&settings));
 
-            let user_prefs = build_default_prefs(
-                &config_map,
-                browser_proxy.as_ref().map(|bp| &bp.prefs),
-                !clean_bms.is_empty(),
-                Some(&search_engine),
-                Some(&default_startup_url),
-            );
-            prepare_webrtc_pref(&browser_dir, &user_prefs)?;
-
-            // Drop pref-backed DNT / GPC from CAMOU_CONFIG just like camoufox/utils.py
-            config_map.remove("navigator.doNotTrack");
-            config_map.remove("navigator.globalPrivacyControl");
-
-            let prop_warnings = validate_and_filter_config(&mut config_map, &exe_path)?;
-            for w in prop_warnings {
-                let _ = self.store.log("WARNING", &w, id);
-                warnings.push(w);
-            }
-
-            let config_env = encode_camou_config_env(&config_map)?;
-            let prefs_env = encode_camou_prefs_env(&user_prefs)?;
-
-            // 8. Validate startup URLs and construct native CLI command without shell interpolation
             let mut valid_urls: Vec<String> = Vec::new();
             if let Some(raw_urls) = profile.get("startup_urls").and_then(Value::as_array) {
                 for raw_u in raw_urls {
@@ -1977,6 +2299,363 @@ impl Runtime {
                 }
             }
 
+            // 7. Build engine-specific fingerprint config & launch payload
+            let mut launch_fp = profile
+                .get("fingerprint")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if let Some(location) = profile.get("location").filter(|l| l.is_object()) {
+                let has_loc = ["ip", "country", "timezone", "locale"]
+                    .iter()
+                    .any(|k| !string(location, k).is_empty())
+                    || location.get("latitude").is_some_and(|v| !v.is_null())
+                    || location.get("longitude").is_some_and(|v| !v.is_null());
+                if has_loc {
+                    self.fingerprints.apply_location_for_engine(
+                        &mut launch_fp,
+                        location,
+                        &profile_engine,
+                        Some(&exe_path),
+                    )?;
+                }
+            }
+
+            let mut config_map = launch_fp
+                .as_object()
+                .cloned()
+                .ok_or_else(|| anyhow!("Profile fingerprint must be a JSON object"))?;
+            crate::fingerprints::ensure_window_dimensions(&mut config_map);
+            let (host_w, host_h) = host_work_area();
+            adapt_window_to_host(&mut config_map, host_w, host_h);
+
+            if is_camouwolf {
+                prepare_chromium_bookmarks(&browser_dir, bookmarks_slice)
+                    .context("Chromium bookmarks preparation failed")?;
+                prepare_chromium_preferences(&browser_dir, !clean_bms.is_empty())
+                    .context("Chromium preferences preparation failed")?;
+
+                if let Some(ref px) = camouwolf_proxy {
+                    if let Some((ref host_port, ref user, ref pass)) = px.socks5_credentials {
+                        config_map.insert(
+                            "proxy:socks5Credentials".into(),
+                            json!({
+                                host_port: {
+                                    "username": user,
+                                    "password": pass
+                                }
+                            }),
+                        );
+                    }
+                } else {
+                    config_map.insert("network:ipv4Only".into(), Value::Bool(true));
+                }
+
+                config_map.remove("headers.User-Agent");
+                config_map.remove("webGl2Enabled");
+                config_map.remove("addons");
+                config_map.remove("voices:blockIfNotDefined");
+                config_map.remove("navigator.doNotTrack");
+                config_map.remove("navigator.globalPrivacyControl");
+
+                let prop_warnings = validate_and_filter_config_for_engine(
+                    &mut config_map,
+                    &exe_path,
+                    ENGINE_CAMOUWOLF,
+                )?;
+                for w in prop_warnings {
+                    let _ = self.store.log("WARNING", &w, id);
+                    warnings.push(w);
+                }
+
+                let launch_w = config_map
+                    .get("window.outerWidth")
+                    .and_then(Value::as_i64)
+                    .filter(|&v| v > 0)
+                    .unwrap_or(1280);
+                let launch_h = config_map
+                    .get("window.outerHeight")
+                    .and_then(Value::as_i64)
+                    .filter(|&v| v > 0)
+                    .unwrap_or(800);
+                let win_x = config_map
+                    .get("window.screenX")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_else(|| ((host_w - launch_w) / 2).max(0));
+                let win_y = config_map
+                    .get("window.screenY")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_else(|| ((host_h - launch_h) / 2).max(0));
+                let intl_lang = config_map
+                    .get("locale:intl")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        config_map
+                            .get("navigator.languages")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| arr.first())
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "en-US".to_owned());
+                let accept_langs_csv = config_map
+                    .get("navigator.languages")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| intl_lang.clone());
+
+                for key in CAMOUWOLF_LAUNCHER_CARRIED_KEYS {
+                    config_map.remove(*key);
+                }
+
+                let config_env = encode_camou_config_env(&config_map)?;
+                let args = build_camouwolf_launch_args(
+                    &browser_dir,
+                    launch_w,
+                    launch_h,
+                    win_x,
+                    win_y,
+                    &intl_lang,
+                    &accept_langs_csv,
+                    headless,
+                    camouwolf_proxy.as_ref(),
+                    &addon_paths,
+                    &valid_urls,
+                    &default_startup_url,
+                );
+
+                let mut cmd = Command::new(browser_path_string(&exe_path));
+                if let Some(exe_dir) = exe_path.parent() {
+                    cmd.current_dir(browser_path_string(exe_dir));
+                }
+                cmd.args(&args);
+                for (k, _) in std::env::vars_os() {
+                    if let Some(k_str) = k.to_str() {
+                        if k_str.starts_with("CAMOU_CONFIG_") || k_str.starts_with("CAMOU_PREFS_") {
+                            cmd.env_remove(k_str);
+                        }
+                    }
+                }
+                for (k, v) in config_env {
+                    cmd.env(k, v);
+                }
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped());
+
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+                }
+                {
+                    let mut sessions = self.sessions.lock();
+                    if let Some(session) = sessions.get_mut(id) {
+                        if (session.stopping || session.state == "stopping")
+                            && session.error.is_empty()
+                        {
+                            session.finish_stop();
+                            session.stopping = false;
+                            bail!("Launch cancelled: profile was stopped");
+                        }
+                    }
+                }
+
+                let mut child = cmd.spawn().with_context(|| {
+                    format!("Failed to spawn {engine_name} binary '{}'", exe_path.display())
+                })?;
+                let child_pid = child.id();
+
+                #[cfg(windows)]
+                let job = match ProcessJob::attach(child_pid) {
+                    Ok(j) => j,
+                    Err(err) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(anyhow!(
+                            "Failed to attach browser to Windows Job Object: {err}"
+                        ));
+                    }
+                };
+
+                let stderr_tail = Arc::new(Mutex::new(String::new()));
+                if let Some(stderr) = child.stderr.take() {
+                    spawn_stderr_reader(stderr, Arc::clone(&stderr_tail), None);
+                }
+
+                #[cfg(windows)]
+                let initial_cpu_sample = Some((Instant::now(), job.total_cpu_ticks()));
+                #[cfg(not(windows))]
+                let initial_cpu_sample = None;
+
+                {
+                    let mut sessions = self.sessions.lock();
+                    if let Some(existing) = sessions.get_mut(id) {
+                        if (existing.stopping || existing.state == "stopping")
+                            && existing.error.is_empty()
+                        {
+                            let _ = child.kill();
+                            #[cfg(windows)]
+                            job.terminate(0);
+                            let _ = child.wait();
+                            existing.finish_stop();
+                            existing.stopping = false;
+                            bail!("Launch cancelled: profile was stopped");
+                        }
+                    }
+                    let session = ProfileSession {
+                        child: Some(child),
+                        #[cfg(windows)]
+                        job: Some(job),
+                        bridge: camouwolf_proxy.and_then(|bp| bp.bridge),
+                        driver: None,
+                        ip_sync: None,
+                        pid: Some(child_pid),
+                        state: "starting".into(),
+                        error: String::new(),
+                        stopping: false,
+                        stderr_tail,
+                        last_cpu_sample: initial_cpu_sample,
+                        last_cpu_percent: 0.0,
+                    };
+                    sessions.insert(id.to_owned(), session);
+                }
+
+                // Chromium startup stabilization window (400 ms)
+                for _ in 0..8 {
+                    std::thread::sleep(Duration::from_millis(50));
+                    let mut sessions = self.sessions.lock();
+                    let Some(session) = sessions.get_mut(id) else {
+                        bail!("Profile session not found");
+                    };
+                    if (session.stopping || session.state == "stopping")
+                        && session.error.is_empty()
+                    {
+                        session.finish_stop();
+                        session.stopping = false;
+                        bail!("Launch cancelled: profile was stopped");
+                    }
+                    if !session.is_alive() {
+                        let reason = if session.error.is_empty() {
+                            "Browser process exited immediately during startup".to_owned()
+                        } else {
+                            session.error.clone()
+                        };
+                        session.finish_stop();
+                        bail!("{reason}");
+                    }
+                }
+
+                if profile_dirty {
+                    self.store.put("profiles", profile)?;
+                }
+
+                let active_pid = {
+                    let mut sessions = self.sessions.lock();
+                    let Some(session) = sessions.get_mut(id) else {
+                        bail!("Profile session not found");
+                    };
+                    if (session.stopping || session.state == "stopping")
+                        && session.error.is_empty()
+                    {
+                        session.finish_stop();
+                        session.stopping = false;
+                        bail!("Launch cancelled: profile was stopped");
+                    }
+                    if !session.is_alive() {
+                        session.finish_stop();
+                        bail!("Browser exited before launch could be completed");
+                    }
+                    session.state = "running".into();
+                    session.pid.unwrap_or(child_pid)
+                };
+
+                let _ = self.store.log(
+                    "INFO",
+                    &format!(
+                        "Successfully launched {engine_name} profile '{profile_name}' (PID: {active_pid}, headless={headless})"
+                    ),
+                    id,
+                );
+
+                return Ok(json!({
+                    "id": id,
+                    "state": "running",
+                    "pid": active_pid,
+                    "warnings": warnings,
+                }));
+            }
+
+            // Camoucat (Firefox) path
+            let bm_addon_dir = prepare_bookmark_addon(&profile_dir, bookmarks_slice)
+                .context("Bookmark addon preparation failed")?;
+            addon_paths.push(browser_path_string(&bm_addon_dir));
+            let ip_sync = if let Some(ref bp) = camoucat_proxy {
+                let endpoints = self.network.egress_urls();
+                Some(IpSync::prepare(&profile_dir, &endpoints, &bp.prefs)?)
+            } else {
+                None
+            };
+
+            if !config_map.contains_key("headers.User-Agent") {
+                if let Some(ua) = config_map.get("navigator.userAgent").and_then(Value::as_str) {
+                    config_map.insert("headers.User-Agent".into(), json!(ua));
+                }
+            }
+            if camoucat_proxy.is_some() {
+                // Firefox spoofing forces default-route UDP discovery and fabricates unusable ICE.
+                config_map.remove("webrtc:ipv4");
+                config_map.remove("webrtc:ipv6");
+            }
+
+            config_map.remove("webGl2Enabled");
+            config_map
+                .entry("voices:blockIfNotDefined".to_owned())
+                .or_insert(Value::Bool(true));
+            config_map.insert(
+                "addons".into(),
+                Value::Array(addon_paths.into_iter().map(Value::String).collect()),
+            );
+
+            let user_prefs = build_default_prefs(
+                &config_map,
+                camoucat_proxy.as_ref().map(|bp| &bp.prefs),
+                !clean_bms.is_empty(),
+                Some(&search_engine),
+                Some(&default_startup_url),
+            );
+            prepare_webrtc_pref(&browser_dir, &user_prefs)?;
+
+            // Drop pref-backed DNT / GPC from CAMOU_CONFIG just like Python helper
+            config_map.remove("navigator.doNotTrack");
+            config_map.remove("navigator.globalPrivacyControl");
+
+            let prop_warnings = validate_and_filter_config_for_engine(
+                &mut config_map,
+                &exe_path,
+                ENGINE_CAMOUCAT,
+            )?;
+            for w in prop_warnings {
+                let _ = self.store.log("WARNING", &w, id);
+                warnings.push(w);
+            }
+
+            let config_env = encode_camou_config_env(&config_map)?;
+            let prefs_env = encode_camou_prefs_env(&user_prefs)?;
+
+            // 8. Construct native CLI command without shell interpolation
             let mut cmd = Command::new(browser_path_string(&exe_path));
             if let Some(exe_dir) = exe_path.parent() {
                 cmd.current_dir(browser_path_string(exe_dir));
@@ -2004,21 +2683,16 @@ impl Runtime {
                     .unwrap_or(800);
                 let host_x = ((host_w - launch_w) / 2).max(0);
                 let host_y = ((host_h - launch_h) / 2).max(0);
-                if let Err(err) = prepare_xulstore_window(&browser_dir, launch_w, launch_h, host_x, host_y) {
+                if let Err(err) =
+                    prepare_xulstore_window(&browser_dir, launch_w, launch_h, host_x, host_y)
+                {
                     let msg = format!("Failed to prepare xulstore window size/position: {err}");
                     let _ = self.store.log("WARNING", &msg, id);
                     warnings.push(msg);
                 }
             }
             cmd.arg("-profile").arg(browser_path_string(&browser_dir));
-
-            if valid_urls.is_empty() {
-                cmd.arg("-url").arg(&default_startup_url);
-            } else {
-                for u in &valid_urls {
-                    cmd.arg("-url").arg(u);
-                }
-            }
+            cmd.args(resolve_launch_args(&valid_urls, &default_startup_url));
 
             // Clear any inherited CAMOU_CONFIG_* or CAMOU_PREFS_* environment variables
             for (k, _) in std::env::vars_os() {
@@ -2057,10 +2731,9 @@ impl Runtime {
                 }
             }
 
-
-            let mut child = cmd
-                .spawn()
-                .with_context(|| format!("Failed to spawn Camoufox binary '{}'", exe_path.display()))?;
+            let mut child = cmd.spawn().with_context(|| {
+                format!("Failed to spawn {engine_name} binary '{}'", exe_path.display())
+            })?;
             let child_pid = child.id();
 
             #[cfg(windows)]
@@ -2076,34 +2749,11 @@ impl Runtime {
             let stderr_tail = Arc::new(Mutex::new(String::new()));
             let debug_endpoint = Arc::new(Mutex::new(None));
             if let Some(stderr) = child.stderr.take() {
-                let tail_clone = Arc::clone(&stderr_tail);
-                let debug_endpoint = Arc::clone(&debug_endpoint);
-                std::thread::spawn(move || {
-                    let mut reader = BufReader::new(stderr);
-                    let mut line = String::new();
-                    loop {
-                        line.clear();
-                        match reader.read_line(&mut line) {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => {
-                                let trimmed = line.trim();
-                                if let Some(endpoint) = BrowserSession::endpoint(trimmed) {
-                                    *debug_endpoint.lock() = Some(endpoint);
-                                }
-                                if !trimmed.is_empty() {
-                                    let mut guard = tail_clone.lock();
-                                    if guard.len() > 2048 {
-                                        guard.drain(..1024);
-                                    }
-                                    if !guard.is_empty() {
-                                        guard.push('\n');
-                                    }
-                                    guard.push_str(trimmed);
-                                }
-                            }
-                        }
-                    }
-                });
+                spawn_stderr_reader(
+                    stderr,
+                    Arc::clone(&stderr_tail),
+                    Some(Arc::clone(&debug_endpoint)),
+                );
             }
 
             #[cfg(windows)]
@@ -2129,7 +2779,7 @@ impl Runtime {
                     child: Some(child),
                     #[cfg(windows)]
                     job: Some(job),
-                    bridge: browser_proxy,
+                    bridge: camoucat_proxy.and_then(|bp| bp.bridge),
                     driver: None,
                     ip_sync,
                     pid: Some(child_pid),
@@ -2192,7 +2842,7 @@ impl Runtime {
                     if let Some(endpoint) = endpoint {
                         let mut driver = BrowserSession::connect(&endpoint, &owned)
                             .context("Không mở được phiên điều khiển nội bộ của trình duyệt")?;
-                        // Await monitor installation instead of Camoufox's fire-and-forget addon bootstrap.
+                        // Await monitor installation instead of fire-and-forget addon bootstrap.
                         let monitor_path = self.sessions.lock().get(id)
                             .and_then(|session| session.ip_sync.as_ref())
                             .map(|sync| browser_path_string(&sync.addon_dir));
@@ -2303,7 +2953,7 @@ impl Runtime {
             let _ = self.store.log(
                 "INFO",
                 &format!(
-                    "Successfully launched profile '{profile_name}' (PID: {active_pid}, headless={headless})"
+                    "Successfully launched {engine_name} profile '{profile_name}' (PID: {active_pid}, headless={headless})"
                 ),
                 id,
             );
@@ -2378,57 +3028,81 @@ impl Runtime {
 
     pub fn status(&self) -> Result<Value> {
         let profiles = self.store.list("profiles")?;
-        let mut sessions = self.sessions.lock();
+        let mut pending_ip_updates: Vec<(String, String)> = Vec::new();
+        let mut pending_errors: Vec<(String, String)> = Vec::new();
         let mut statuses = Map::with_capacity(profiles.len());
 
-        for mut profile in profiles {
-            let pid_str = string(&profile, "id").to_owned();
-            if pid_str.is_empty() {
-                continue;
-            }
-            let entry = if let Some(session) = sessions.get_mut(&pid_str) {
-                if session.is_alive() {
-                    if session.state == "running" {
-                        match session.refresh_proxy_ip() {
-                            Ok(Some(ip)) => {
-                                if update_profile_ip(&mut profile, &ip)? {
-                                    profile = self.store.put("profiles", profile)?;
+        {
+            let mut sessions = self.sessions.lock();
+            for profile in profiles {
+                let pid_str = string(&profile, "id").to_owned();
+                if pid_str.is_empty() {
+                    continue;
+                }
+                let entry = if let Some(session) = sessions.get_mut(&pid_str) {
+                    if session.is_alive() {
+                        if session.state == "running" {
+                            match session.refresh_proxy_ip() {
+                                Ok(Some(ip)) => {
+                                    pending_ip_updates.push((pid_str.clone(), ip));
                                 }
-                            },
-                            Ok(None) => {},
-                            Err(error) => { let _ = self.store.log("ERROR", &format!("{error:#}"), &pid_str); },
+                                Ok(None) => {}
+                                Err(error) => {
+                                    pending_errors.push((pid_str.clone(), format!("{error:#}")));
+                                }
+                            }
                         }
+                        let (cpu, mem) = session.sample_metrics();
+                        json!({
+                            "state": session.state,
+                            "pid": session.pid,
+                            "cpu_percent": cpu,
+                            "memory_mb": mem,
+                            "error": session.error,
+                            "egress_ip": profile["location"]["ip"],
+                        })
+                    } else {
+                        json!({
+                            "state": session.state,
+                            "pid": Value::Null,
+                            "cpu_percent": 0.0,
+                            "memory_mb": 0.0,
+                            "error": session.error,
+                            "egress_ip": profile["location"]["ip"],
+                        })
                     }
-                    let (cpu, mem) = session.sample_metrics();
-                    json!({
-                        "state": session.state,
-                        "pid": session.pid,
-                        "cpu_percent": cpu,
-                        "memory_mb": mem,
-                        "error": session.error,
-                        "egress_ip": profile["location"]["ip"],
-                    })
                 } else {
                     json!({
-                        "state": session.state,
+                        "state": "stopped",
                         "pid": Value::Null,
                         "cpu_percent": 0.0,
                         "memory_mb": 0.0,
-                        "error": session.error,
+                        "error": "",
                         "egress_ip": profile["location"]["ip"],
                     })
+                };
+                statuses.insert(pid_str, entry);
+            }
+        }
+
+        for (pid_str, msg) in pending_errors {
+            let clean = self.store.redact_text(&msg);
+            let _ = self.store.log("ERROR", &clean, &pid_str);
+        }
+
+        if !pending_ip_updates.is_empty() {
+            let _op = self.store.operation.lock();
+            for (pid_str, ip) in pending_ip_updates {
+                if let Some(mut latest) = self.store.get("profiles", &pid_str)? {
+                    if update_profile_ip(&mut latest, &ip)? {
+                        let updated = self.store.put("profiles", latest)?;
+                        if let Some(entry) = statuses.get_mut(&pid_str).and_then(Value::as_object_mut)
+                        {
+                            entry.insert("egress_ip".into(), updated["location"]["ip"].clone());
+                        }
+                    }
                 }
-            } else {
-                json!({
-                    "state": "stopped",
-                    "pid": Value::Null,
-                    "cpu_percent": 0.0,
-                    "memory_mb": 0.0,
-                    "error": "",
-                    "egress_ip": profile["location"]["ip"],
-                })
-            };
-            statuses.insert(pid_str, entry);
+            }
         }
 
         Ok(Value::Object(statuses))
@@ -2444,6 +3118,7 @@ impl Drop for Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::utcnow;
 
     #[test]
     fn oversized_user_preferences_fail_without_truncating_the_profile() {
@@ -3306,23 +3981,25 @@ mod tests {
     #[test]
     #[ignore]
     fn smoke_real_browser_startup_stop_all_cancellation() {
-        let exe_candidate = match std::env::var("CAMOUFOX_SMOKE_EXE") {
-            Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
-            _ => {
-                let default_path = PathBuf::from(
-                    r"C:\Users\Huy\AppData\Local\CamouManagerRust\versions\v156.0.1-beta.36\camoufox.exe",
+        let exe_candidate = match std::env::var("CAMOUCAT_SMOKE_EXE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("CAMOUFOX_SMOKE_EXE")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            }) {
+            Some(v) => PathBuf::from(v.trim()),
+            None => {
+                eprintln!(
+                    "CAMOUCAT_SMOKE_EXE / CAMOUFOX_SMOKE_EXE not set; skipping real browser smoke scenario"
                 );
-                if default_path.is_file() {
-                    default_path
-                } else {
-                    eprintln!("CAMOUFOX_SMOKE_EXE not set; skipping real browser smoke scenario");
-                    return;
-                }
+                return;
             }
         };
         assert!(
             exe_candidate.is_file(),
-            "Real Camoufox binary required at {}",
+            "Real browser binary required at {}",
             exe_candidate.display()
         );
 
@@ -3701,5 +4378,109 @@ mod tests {
         assert_eq!(val["policies"]["SearchEngines"]["PreventInstalls"], false);
         let adds = val["policies"]["SearchEngines"]["Add"].as_array().unwrap();
         assert!(adds.iter().any(|e| e["Name"] == "DuckDuckGo" && e["URLTemplate"].as_str().unwrap().contains("{searchTerms}")));
+    }
+
+    #[test]
+    fn test_build_camouwolf_launch_args_and_chromium_profile_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let bdir = dir.path().join("browser");
+        fs::create_dir_all(&bdir).unwrap();
+
+        let proxy = crate::network::CamouwolfProxy {
+            proxy_server: "socks5://127.0.0.1:1080".to_owned(),
+            socks5_credentials: Some(("127.0.0.1:1080".to_owned(), "u".into(), "p".into())),
+            bridge: None,
+            disable_non_proxied_udp: true,
+        };
+        let args = build_camouwolf_launch_args(
+            &bdir,
+            1280,
+            800,
+            10,
+            20,
+            "vi-VN",
+            "vi-VN,vi,en-US",
+            true,
+            Some(&proxy),
+            &["C:/addons/ext1".to_owned()],
+            &[],
+            "https://duckduckgo.com",
+        );
+        assert!(args.iter().any(|a| a.starts_with("--user-data-dir=")));
+        assert!(args.contains(&"--window-size=1280,800".to_owned()));
+        assert!(args.contains(&"--window-position=10,20".to_owned()));
+        assert!(args.contains(&"--lang=vi-VN".to_owned()));
+        assert!(args.contains(&"--accept-lang=vi-VN,vi,en-US".to_owned()));
+        assert!(args.contains(&"--proxy-server=socks5://127.0.0.1:1080".to_owned()));
+        assert!(args.contains(&"--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_owned()));
+        assert!(args.contains(&"--headless=new".to_owned()));
+        assert!(args.contains(&"--load-extension=C:/addons/ext1".to_owned()));
+        assert!(args.contains(&"https://duckduckgo.com".to_owned()));
+        assert!(!args.contains(&"-profile".to_owned()));
+        assert!(!args.contains(&"-url".to_owned()));
+
+        prepare_chromium_bookmarks(
+            &bdir,
+            &[json!({"title": "Docs", "url": "https://example.com"})],
+        )
+        .unwrap();
+        let bm: Value =
+            serde_json::from_str(&fs::read_to_string(bdir.join("Default/Bookmarks")).unwrap())
+                .unwrap();
+        assert_eq!(bm["version"], 1);
+        assert_eq!(bm["roots"]["bookmark_bar"]["children"][0]["name"], "CamouManager");
+        assert_eq!(
+            bm["roots"]["bookmark_bar"]["children"][0]["children"][0]["url"],
+            "https://example.com/"
+        );
+
+        let prefs_path = bdir.join("Default/Preferences");
+        fs::write(&prefs_path, r#"{"profile":{"name":"Keep"}}"#).unwrap();
+        prepare_chromium_preferences(&bdir, true).unwrap();
+        let prefs: Value =
+            serde_json::from_str(&fs::read_to_string(&prefs_path).unwrap()).unwrap();
+        assert_eq!(prefs["profile"]["name"], "Keep");
+        assert_eq!(prefs["bookmark_bar"]["show_on_all_tabs"], true);
+    }
+
+    #[test]
+    fn test_validate_and_filter_camouwolf_bundled_schema_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("camouwolf.exe");
+        fs::write(&exe, b"wolf").unwrap();
+
+        let mut cfg = Map::new();
+        cfg.insert("canvas:farblingToken".into(), json!("0123456789abcdef0123456789abcdef"));
+        cfg.insert("voices".into(), json!(["Alex|en-US|Alex|1|1"]));
+        cfg.insert("unknown:key".into(), json!(true));
+        let warnings = validate_and_filter_config_for_engine(&mut cfg, &exe, ENGINE_CAMOUWOLF).unwrap();
+        assert!(warnings.iter().any(|w| w.contains("unknown:key")));
+        assert!(!cfg.contains_key("unknown:key"));
+        assert!(cfg.contains_key("canvas:farblingToken"));
+
+        let mut bad = Map::new();
+        bad.insert("navigator.hardwareConcurrency".into(), json!("not-a-number"));
+        assert!(validate_and_filter_config_for_engine(&mut bad, &exe, ENGINE_CAMOUWOLF).is_err());
+
+        let mut bad_voices = Map::new();
+        bad_voices.insert("voices".into(), json!([{"name": "not-string"}]));
+        assert!(validate_and_filter_config_for_engine(&mut bad_voices, &exe, ENGINE_CAMOUWOLF).is_err());
+    }
+
+    #[test]
+    fn test_clean_display_path_and_utf8_stderr_truncation() {
+        assert_eq!(
+            crate::engine::clean_display_path(Path::new(r"\\?\C:\Users\Test\camoucat.exe")),
+            r"C:\Users\Test\camoucat.exe"
+        );
+        assert_eq!(
+            crate::engine::clean_display_path(Path::new(r"\\?\UNC\server\share\camouwolf.exe")),
+            r"\\server\share\camouwolf.exe"
+        );
+
+        let mut buf = "😀".repeat(600); // 2400 UTF-8 bytes
+        append_stderr_line(&mut buf, "dòng cuối tiếng Việt 🚀");
+        assert!(buf.ends_with("dòng cuối tiếng Việt 🚀"));
+        assert!(buf.len() < 2048);
     }
 }

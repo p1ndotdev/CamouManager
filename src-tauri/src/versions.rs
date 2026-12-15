@@ -12,9 +12,52 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-const GITHUB_RELEASES_URL: &str = "https://api.github.com/repos/daijro/camoufox/releases";
+use crate::engine::{
+    clean_display_path, engine_from_version_id, engine_of, engine_title, find_browser_exe,
+    normalize_engine, strip_engine_prefix, version_id_for, ENGINE_CAMOUCAT, ENGINE_CAMOUWOLF,
+};
+
+pub const CAMOUCAT_RELEASES_URL: &str = "https://api.github.com/repos/daijro/camoucat/releases";
+pub const CAMOUWOLF_RELEASES_URL: &str = "https://api.github.com/repos/CamouBrowser/camouwolf/releases";
 const APP_RELEASES_URL: &str = "https://api.github.com/repos/p1ndotdev/CamouManager/releases";
-const MAX_UNCOMPRESSED_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB safe limit
+const MAX_UNCOMPRESSED_ARCHIVE_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB safe limit
+const MAX_METADATA_HTTP_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SHA_HTTP_BYTES: usize = 64 * 1024;
+const MAX_APP_EXE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_TRUNCATED_RETRIES: u32 = 8;
+
+fn is_allowed_download_url(parsed: &Url) -> bool {
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let is_https = parsed.scheme() == "https";
+    let host = parsed.host_str().unwrap_or("");
+    let is_trusted_host = matches!(
+        host,
+        "github.com"
+            | "api.github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+            | "codeload.github.com"
+            | "raw.githubusercontent.com"
+    ) || host.ends_with(".githubusercontent.com");
+    if is_https && is_trusted_host {
+        return true;
+    }
+    cfg!(test)
+        && matches!(parsed.scheme(), "https" | "http")
+        && matches!(host, "127.0.0.1" | "localhost" | "example.com")
+}
+
+fn read_bounded_string(mut reader: Box<dyn Read + Send>, limit: usize) -> Result<String> {
+    let mut buf = Vec::new();
+    reader.by_ref().take((limit + 1) as u64).read_to_end(&mut buf)?;
+    if buf.len() > limit {
+        return Err(anyhow!("HTTP response body exceeds {} bytes limit", limit));
+    }
+    Ok(String::from_utf8(buf)?)
+}
 
 /// Check if asset name corresponds to Windows x86_64 build.
 pub fn is_win_x86_64_asset(asset_name: &str) -> bool {
@@ -49,12 +92,12 @@ pub fn is_browser_release(tag: &str, name: &str) -> bool {
     RE.is_match(clean)
 }
 
-/// Parse tag like 'v156.0.1-beta.36' into (version, build).
+/// Parse tag like 'v156.0.1-beta.36' or 'camouwolf-v158.0.8127.36-1' into (version, build).
 pub fn parse_tag_version(tag: &str) -> (String, String) {
-    let clean = tag.trim().trim_start_matches(['v', 'V']);
+    let clean = strip_engine_prefix(tag).trim_start_matches(['v', 'V']);
     let clean = clean.split_once('+').map(|(v, _)| v).unwrap_or(clean);
     static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"^(\d+\.\d+(?:\.\d+)?)(?:-([a-zA-Z0-9.]+))?$").unwrap()
+        regex::Regex::new(r"^(\d+(?:\.\d+)+)(?:-([a-zA-Z0-9.-]+))?$").unwrap()
     });
     if let Some(caps) = RE.captures(clean) {
         let ver = caps.get(1).map(|m| m.as_str()).unwrap_or(clean).to_string();
@@ -67,8 +110,8 @@ pub fn parse_tag_version(tag: &str) -> (String, String) {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PrereleaseToken {
-    Numeric(u64),
     Text(String),
+    Numeric(u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -85,14 +128,17 @@ pub struct VersionSortKey {
 
 pub fn parse_version_key(tag: &str) -> VersionSortKey {
     let mut clean = tag.trim();
-    if let Some(stripped) = clean.strip_prefix("Camoufox") {
-        clean = stripped.trim();
+    for prefix in ["camoucat-", "camouwolf-", "camoufox-", "Camoucat", "Camouwolf", "Camoufox"] {
+        if clean.len() >= prefix.len() && clean[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            clean = clean[prefix.len()..].trim();
+            break;
+        }
     }
     clean = clean.trim_start_matches(['v', 'V']).trim();
 
     if clean.is_empty() {
         return VersionSortKey {
-            release: vec![0, 0, 0],
+            release: vec![0, 0, 0, 0],
             stage: ReleaseStage::Prerelease(Vec::new()),
         };
     }
@@ -111,9 +157,9 @@ pub fn parse_version_key(tag: &str) -> VersionSortKey {
         .collect();
 
     if release.is_empty() {
-        release = vec![0, 0, 0];
+        release = vec![0, 0, 0, 0];
     } else {
-        while release.len() < 3 {
+        while release.len() < 4 {
             release.push(0);
         }
     }
@@ -127,7 +173,7 @@ pub fn parse_version_key(tag: &str) -> VersionSortKey {
                 ReleaseStage::Prerelease(Vec::new())
             } else {
                 let mut tokens = Vec::new();
-                for chunk in pre.split('.') {
+                for chunk in pre.split(['.', '-']) {
                     let chunk = chunk.trim();
                     if chunk.is_empty() {
                         continue;
@@ -241,7 +287,9 @@ pub struct ReqwestTransport {
 impl Default for ReqwestTransport {
     fn default() -> Self {
         let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(30))
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(30))
+            .tcp_keepalive(Some(Duration::from_secs(30)))
             .build()
             .unwrap_or_default();
         Self { client }
@@ -250,8 +298,20 @@ impl Default for ReqwestTransport {
 
 impl Transport for ReqwestTransport {
     fn execute(&self, req: HttpRequest) -> Result<HttpResponse> {
+        let parsed = Url::parse(&req.url).context("Invalid HTTP URL")?;
+        let send_token = parsed.host_str() == Some("api.github.com");
+        let path = parsed.path();
+        let short_timeout = send_token
+            || path.ends_with(".sha256")
+            || path.rsplit('/').next() == Some("SHA256SUMS.txt");
         let mut builder = self.client.get(&req.url);
+        if short_timeout {
+            builder = builder.timeout(Duration::from_secs(30));
+        }
         for (k, v) in req.headers {
+            if k.eq_ignore_ascii_case("authorization") && !send_token {
+                continue;
+            }
             builder = builder.header(&k, &v);
         }
         let resp = builder.send().context("HTTP request failed")?;
@@ -273,6 +333,7 @@ impl Transport for ReqwestTransport {
 #[derive(Debug, Clone)]
 struct InstallStatus {
     version_id: String,
+    engine: String,
     name: String,
     state: String,
     downloaded_bytes: u64,
@@ -301,7 +362,7 @@ impl Drop for ActiveGuard {
     }
 }
 
-/// Versions service managing Camoufox installations, updates, discovery, and deletion.
+/// Versions service managing Camoucat and Camouwolf installations, updates, discovery, and deletion.
 pub struct Versions {
     store: Arc<crate::store::Store>,
     transport: Arc<dyn Transport>,
@@ -334,6 +395,7 @@ impl Versions {
             transport,
             status: Mutex::new(InstallStatus {
                 version_id: String::new(),
+                engine: ENGINE_CAMOUCAT.to_string(),
                 name: String::new(),
                 state: "idle".to_string(),
                 downloaded_bytes: 0,
@@ -370,6 +432,7 @@ impl Versions {
         let st = self.status.lock();
         json!({
             "version_id": st.version_id,
+            "engine": st.engine,
             "name": st.name,
             "state": st.state,
             "downloaded_bytes": st.downloaded_bytes,
@@ -439,6 +502,7 @@ impl Versions {
 
         Ok(json!({
             "version_id": st.version_id,
+            "engine": st.engine,
             "name": st.name,
             "state": st.state,
             "downloaded_bytes": st.downloaded_bytes,
@@ -447,8 +511,52 @@ impl Versions {
         }))
     }
 
-    /// Fetch available official GitHub releases for Windows x86_64 Camoufox.
+    /// Fetch available official GitHub releases for Windows x86_64 across all supported engines.
     pub fn available(&self) -> Result<Vec<Value>> {
+        self.available_for(None)
+    }
+
+    /// Fetch available official GitHub releases for Windows x86_64 for a specific engine
+    /// (`"camoucat"`, `"camouwolf"`, or `None` / `"all"` for both).
+    pub fn available_for(&self, engine_filter: Option<&str>) -> Result<Vec<Value>> {
+        let engines: Vec<&'static str> = match engine_filter.map(str::trim).unwrap_or("") {
+            "" | "all" => vec![ENGINE_CAMOUCAT, ENGINE_CAMOUWOLF],
+            other => vec![normalize_engine(other)?],
+        };
+
+        let mut all_results = Vec::new();
+        let mut errors = Vec::new();
+
+        for &engine in &engines {
+            match self.fetch_engine_releases(engine) {
+                Ok(mut rows) => all_results.append(&mut rows),
+                Err(err) => {
+                    let msg = format!("{}: {err:#}", engine_title(engine));
+                    let _ = self.store.log("WARNING", &format!("Failed to query releases for {msg}"), "");
+                    errors.push(msg);
+                }
+            }
+        }
+
+        if all_results.is_empty() && !errors.is_empty() {
+            return Err(anyhow!("{}", errors.join("; ")));
+        }
+
+        self.store.log(
+            "INFO",
+            &format!("Found {} available Windows x86_64 releases", all_results.len()),
+            "",
+        )?;
+        Ok(all_results)
+    }
+
+    fn fetch_engine_releases(&self, engine: &str) -> Result<Vec<Value>> {
+        let releases_url = match engine {
+            ENGINE_CAMOUWOLF => CAMOUWOLF_RELEASES_URL,
+            _ => CAMOUCAT_RELEASES_URL,
+        };
+        let title = engine_title(engine);
+
         let mut headers = vec![
             ("User-Agent".to_string(), "CamouManager".to_string()),
             ("Accept".to_string(), "application/vnd.github.v3+json".to_string()),
@@ -464,7 +572,7 @@ impl Versions {
         let resp = self
             .transport
             .execute(HttpRequest {
-                url: GITHUB_RELEASES_URL.to_string(),
+                url: releases_url.to_string(),
                 headers,
             })
             .context("Network error querying GitHub releases")?;
@@ -473,10 +581,7 @@ impl Versions {
             return Err(anyhow!("GitHub releases query failed with status {}", resp.status));
         }
 
-        let mut body_str = String::new();
-        let mut reader = resp.body;
-        reader.read_to_string(&mut body_str)?;
-
+        let body_str = read_bounded_string(resp.body, MAX_METADATA_HTTP_BYTES)?;
         let releases_data: Value = serde_json::from_str(&body_str)
             .context("Failed to parse GitHub releases JSON")?;
 
@@ -523,8 +628,11 @@ impl Versions {
             // Extract expected SHA256 from digest field if available
             let mut expected_sha256 = String::new();
             if let Some(digest_field) = target_asset.get("digest").and_then(Value::as_str) {
-                if digest_field.to_lowercase().starts_with("sha256:") {
-                    expected_sha256 = digest_field[7..].trim().to_lowercase();
+                if let Some(hex_part) = digest_field
+                    .strip_prefix("sha256:")
+                    .or_else(|| digest_field.strip_prefix("SHA256:"))
+                {
+                    expected_sha256 = hex_part.trim().to_lowercase();
                 }
             }
 
@@ -538,17 +646,19 @@ impl Versions {
                         .unwrap_or(false)
                 }) {
                     if let Some(c_url) = comp_asset.get("browser_download_url").and_then(Value::as_str) {
-                        if let Ok(c_resp) = self.transport.execute(HttpRequest {
-                            url: c_url.to_string(),
-                            headers: vec![("User-Agent".to_string(), "CamouManager".to_string())],
-                        }) {
-                            if c_resp.status == 200 {
-                                let mut c_text = String::new();
-                                let mut c_reader = c_resp.body;
-                                if c_reader.read_to_string(&mut c_text).is_ok() {
-                                    static SHA_RE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b[a-f0-9]{64}\b").unwrap());
-                                    if let Some(m) = SHA_RE.find(&c_text) {
-                                        expected_sha256 = m.as_str().to_lowercase();
+                        if Url::parse(c_url).is_ok_and(|u| is_allowed_download_url(&u)) {
+                            if let Ok(c_resp) = self.transport.execute(HttpRequest {
+                                url: c_url.to_string(),
+                                headers: vec![("User-Agent".to_string(), "CamouManager".to_string())],
+                            }) {
+                                if c_resp.status == 200 {
+                                    if let Ok(c_text) = read_bounded_string(c_resp.body, MAX_SHA_HTTP_BYTES) {
+                                        static SHA_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+                                            regex::Regex::new(r"(?i)\b[a-f0-9]{64}\b").unwrap()
+                                        });
+                                        if let Some(m) = SHA_RE.find(&c_text) {
+                                            expected_sha256 = m.as_str().to_lowercase();
+                                        }
                                     }
                                 }
                             }
@@ -557,10 +667,25 @@ impl Versions {
                 }
             }
 
+            let id = version_id_for(engine, tag_name);
             let (ver, build) = parse_tag_version(tag_name);
+            let display_name = {
+                let trimmed = rel_name.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                if trimmed.is_empty() {
+                    format!("{title} {tag_name}")
+                } else if lower.starts_with(&title.to_ascii_lowercase()) || lower.starts_with("camoufox") {
+                    trimmed.to_owned()
+                } else {
+                    format!("{title} {trimmed}")
+                }
+            };
+
             results.push(json!({
-                "id": tag_name,
-                "name": rel_name,
+                "id": id,
+                "engine": engine,
+                "name": display_name,
+                "tag": tag_name,
                 "tag_name": tag_name,
                 "version": ver,
                 "build": build,
@@ -568,7 +693,7 @@ impl Versions {
                 "asset_name": asset_name,
                 "asset_url": asset_url,
                 "asset_size": asset_size,
-                "size": asset_size, // Frontend size field
+                "size": asset_size,
                 "prerelease": rel.get("prerelease").and_then(Value::as_bool).unwrap_or(false),
                 "draft": rel.get("draft").and_then(Value::as_bool).unwrap_or(false),
                 "created_at": rel.get("created_at").and_then(Value::as_str).unwrap_or(""),
@@ -576,106 +701,13 @@ impl Versions {
             }));
         }
 
-        self.store.log(
-            "INFO",
-            &format!("Found {} available Windows x86_64 releases", results.len()),
-            "",
-        )?;
         Ok(results)
     }
 
-    /// List all currently installed Camoufox browser versions, newest semantic release first.
+    /// List all currently installed browser versions (Camoucat and Camouwolf), newest semantic release first.
     pub fn installed(&self) -> Result<Vec<Value>> {
         let _op = self.store.operation.lock();
-        self.sync_disk_versions()?;
-        let records = self.store.list("versions")?;
-        let mut valid: Vec<Value> = records
-            .into_iter()
-            .filter(|r| {
-                let p = r.get("path").and_then(Value::as_str).unwrap_or("");
-                Path::new(p).is_file()
-            })
-            .collect();
-
-        valid.sort_by(|a, b| version_sort_key(b).cmp(&version_sort_key(a)));
-        Ok(valid)
-    }
-
-    /// Discover valid Camoufox installations in versions_dir, skipping staging/norm directories.
-    fn sync_disk_versions(&self) -> Result<()> {
-        if !self.store.versions_dir.exists() {
-            return Ok(());
-        }
-
-        let existing_list = self.store.list("versions")?;
-        let existing_map: HashMap<String, Value> = existing_list
-            .into_iter()
-            .filter_map(|r| {
-                let id = r.get("id").and_then(Value::as_str)?.to_owned();
-                Some((id, r))
-            })
-            .collect();
-
-        let entries = match fs::read_dir(&self.store.versions_dir) {
-            Ok(e) => e,
-            Err(_) => return Ok(()),
-        };
-
-        for entry in entries.flatten() {
-            let child = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-
-            if !child.is_dir() || name.starts_with('.') {
-                continue;
-            }
-
-            if crate::files::reject_link(&child).is_err() {
-                continue;
-            }
-
-            let exe_path = if child.join("camoufox.exe").is_file() {
-                child.join("camoufox.exe")
-            } else if let Some(p) = find_camoufox_exe(&child) {
-                p
-            } else {
-                continue;
-            };
-
-            if let Some(existing) = existing_map.get(&name) {
-                let p_str = existing.get("path").and_then(Value::as_str).unwrap_or("");
-                if Path::new(p_str).is_file() {
-                    continue;
-                }
-            }
-
-            let mut ver_info = serde_json::Map::new();
-            let ver_file = exe_path.parent().unwrap_or(&child).join("version.json");
-            if ver_file.is_file() {
-                if let Ok(content) = fs::read_to_string(&ver_file) {
-                    if let Ok(Value::Object(map)) = serde_json::from_str(&content) {
-                        ver_info = map;
-                    }
-                }
-            }
-
-            let ver_name = ver_info
-                .get("build")
-                .and_then(Value::as_str)
-                .or_else(|| ver_info.get("version").and_then(Value::as_str))
-                .unwrap_or(&name);
-
-            let record = json!({
-                "id": name,
-                "name": format!("Camoufox {}", ver_name),
-                "path": exe_path.to_string_lossy(),
-                "release_url": "",
-                "installed_at": crate::store::utcnow(),
-                "status": "installed",
-            });
-            let _ = self.store.put("versions", record);
-        }
-
-        Ok(())
+        sync_installed_versions(&self.store)
     }
 
     /// Safely delete an installed version, verifying pinned status, junction escapes, and managed roots.
@@ -691,7 +723,12 @@ impl Versions {
         let profiles = self.store.list("profiles")?;
         let users: Vec<String> = profiles
             .iter()
-            .filter(|p| p.get("browser_version").and_then(Value::as_str) == Some(version_id))
+            .filter(|p| {
+                p.get("browser_version")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    == Some(version_id)
+            })
             .map(|p| {
                 p.get("name")
                     .and_then(Value::as_str)
@@ -754,8 +791,12 @@ impl Versions {
             fs::remove_dir_all(&target)?;
         }
 
+        let title = record
+            .as_ref()
+            .map(|r| engine_title(engine_of(r)))
+            .unwrap_or_else(|| engine_title(engine_from_version_id(version_id)));
         self.store.delete("versions", version_id)?;
-        self.store.log("INFO", &format!("Deleted Camoufox {}", version_id), "")?;
+        self.store.log("INFO", &format!("Deleted {title} {version_id}"), "")?;
         Ok(())
     }
 
@@ -763,19 +804,31 @@ impl Versions {
     /// Resolves official release metadata internally; returns Ok(None) on cancellation.
     pub fn install(&self, id: &str) -> Result<Option<Value>> {
         validate_safe_version_id(id)?;
+        let target_engine = engine_from_version_id(id);
+        let title = engine_title(target_engine);
+        let display_ver = strip_engine_prefix(id);
 
         // Return immediately if already installed without claiming active worker slot
         let target_dir = self.store.versions_dir.join(id);
-        let exe_path = target_dir.join("camoufox.exe");
-        if exe_path.exists() {
+        if let Some((exe_path, detected_engine)) = find_browser_exe(&target_dir, Some(target_engine)) {
             let _op = self.store.operation.lock();
-            if let Some(existing) = self.store.get("versions", id)? {
+            let clean_path = clean_display_path(&exe_path);
+            if let Some(mut existing) = self.store.get("versions", id)? {
+                let needs_sync = existing.get("engine").and_then(Value::as_str) != Some(detected_engine)
+                    || existing.get("path").and_then(Value::as_str) != Some(clean_path.as_str());
+                if needs_sync {
+                    existing["engine"] = json!(detected_engine);
+                    existing["path"] = json!(clean_path);
+                    existing = self.store.put("versions", existing)?;
+                }
                 return Ok(Some(existing));
             }
             let record = json!({
                 "id": id,
-                "name": format!("Camoufox {}", id),
-                "path": exe_path.to_string_lossy(),
+                "engine": detected_engine,
+                "tag": display_ver,
+                "name": format!("{title} {display_ver}"),
+                "path": clean_path,
                 "release_url": "",
                 "installed_at": crate::store::utcnow(),
                 "status": "installed",
@@ -797,7 +850,8 @@ impl Versions {
             }
             self.active_worker.store(true, Ordering::SeqCst);
             st.version_id = id.to_string();
-            st.name = format!("Camoufox {}", id);
+            st.engine = target_engine.to_string();
+            st.name = format!("{title} {display_ver}");
             st.state = "downloading".to_string();
             st.downloaded_bytes = 0;
             st.total_bytes = None;
@@ -814,7 +868,7 @@ impl Versions {
             cleanup_hook: self.cleanup_hook.clone(),
         };
 
-        let run_result = self.run_install(id, &cleanup_staging);
+        let run_result = self.run_install(id, target_engine, &cleanup_staging);
         match run_result {
             Ok(Some(saved)) => Ok(Some(saved)),
             Ok(None) => {
@@ -836,14 +890,15 @@ impl Versions {
     fn run_install(
         &self,
         id: &str,
+        target_engine: &str,
         cleanup_staging: &Arc<Mutex<Option<PathBuf>>>,
     ) -> Result<Option<Value>> {
         if self.cancel_requested.load(Ordering::SeqCst) {
             return Ok(None);
         }
 
-        // Resolve official release metadata internally
-        let available_releases = self.available()?;
+        // Resolve official release metadata internally for the target engine
+        let available_releases = self.available_for(Some(target_engine))?;
         if self.cancel_requested.load(Ordering::SeqCst) {
             return Ok(None);
         }
@@ -855,6 +910,12 @@ impl Versions {
                     || r.get("tag_name").and_then(Value::as_str) == Some(id)
             })
             .ok_or_else(|| anyhow!("No available download found for version '{}'", id))?;
+
+        let tag_name = matched
+            .get("tag_name")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| strip_engine_prefix(id))
+            .to_string();
 
         let asset_url = matched
             .get("asset_url")
@@ -899,20 +960,13 @@ impl Versions {
             return Ok(None);
         }
 
-        // Verify download URL is HTTPS (test suite permits configured mock/local fixtures)
         let parsed_url = Url::parse(&asset_url).context("Invalid release asset URL")?;
-        let is_https = parsed_url.scheme() == "https";
-        let is_test_allowed = cfg!(test)
-            && matches!(
-                parsed_url.host_str(),
-                Some("127.0.0.1" | "localhost" | "example.com")
-            );
-
-        if !is_https && !is_test_allowed {
-            return Err(anyhow!("Only HTTPS release download URLs are permitted"));
+        if !is_allowed_download_url(&parsed_url) {
+            return Err(anyhow!("Only HTTPS GitHub release download URLs are permitted"));
         }
 
-        // Create staging directory inside managed versions_dir
+        // Create staging and temporary download directories inside managed versions_dir
+        fs::create_dir_all(&self.store.versions_dir)?;
         let staging_id = format!(
             ".staging_{}_{}",
             id,
@@ -923,19 +977,20 @@ impl Versions {
         *cleanup_staging.lock() = Some(staging_dir.clone());
 
         let temp_dl_dir = tempfile::Builder::new()
-            .prefix("camou_dl_")
-            .tempdir()
+            .prefix(&format!(".dl_{}_", id))
+            .tempdir_in(&self.store.versions_dir)
             .context("Failed to create temporary download directory")?;
-        let temp_zip = temp_dl_dir.path().join("camoufox.zip");
+        let temp_zip = temp_dl_dir.path().join("browser.zip");
 
-        // Download loop with pause, resume (Range), invalid 206 discard, and server ignored range handling
+        // Download loop with pause, resume (Range), invalid 206 discard, and bounded EOF retries
         let mut downloaded_bytes: u64 = 0;
+        let mut truncated_retries: u32 = 0;
         loop {
             if self.cancel_requested.load(Ordering::SeqCst) {
                 return Ok(None);
             }
 
-            // A quick resume must still close the response interrupted by pause.
+            let iter_start_bytes = downloaded_bytes;
             let pause_epoch = self.pause_epoch.load(Ordering::SeqCst);
             let mut req_headers = vec![("User-Agent".to_string(), "CamouManager".to_string())];
             if parsed_url.host_str() == Some("api.github.com") {
@@ -962,7 +1017,6 @@ impl Versions {
                         return Ok(None);
                     }
                     if self.pause_requested.load(Ordering::SeqCst) {
-                        // Connection interrupted while pausing; proceed to pause barrier
                         self.wait_pause_resume();
                         if self.cancel_requested.load(Ordering::SeqCst) {
                             return Ok(None);
@@ -998,7 +1052,6 @@ impl Versions {
                     if range_valid {
                         mode_append = true;
                     } else {
-                        // Invalid 206 range response: discard and refetch from byte 0
                         drop(resp);
                         downloaded_bytes = 0;
                         self.status.lock().downloaded_bytes = 0;
@@ -1006,14 +1059,12 @@ impl Versions {
                         continue;
                     }
                 } else if resp.status == 200 {
-                    // Server ignored Range header: restart safely from byte 0 without duplicate bytes
                     downloaded_bytes = 0;
                     self.status.lock().downloaded_bytes = 0;
                     if let Some(cl) = resp.header("content-length").and_then(|s| s.parse::<u64>().ok()) {
                         self.status.lock().total_bytes = Some(cl);
                     }
                 } else if resp.status == 416 {
-                    // Range not satisfiable: restart safely
                     downloaded_bytes = 0;
                     self.status.lock().downloaded_bytes = 0;
                     let _ = fs::remove_file(&temp_zip);
@@ -1079,7 +1130,6 @@ impl Versions {
                 }
             }
 
-            // Closing stream and file releases socket connection immediately on pause/break
             drop(stream);
             drop(file);
 
@@ -1087,7 +1137,6 @@ impl Versions {
                 return Ok(None);
             }
 
-            // Wait cooperatively if paused
             if self.pause_requested.load(Ordering::SeqCst) {
                 self.wait_pause_resume();
             }
@@ -1101,6 +1150,19 @@ impl Versions {
                 if total.map_or(true, |tot| downloaded_bytes >= tot) {
                     break;
                 }
+                if downloaded_bytes > iter_start_bytes {
+                    truncated_retries = 0;
+                } else {
+                    truncated_retries += 1;
+                    if truncated_retries >= MAX_TRUNCATED_RETRIES {
+                        return Err(anyhow!(
+                            "Download stream ended prematurely ({} of {} bytes) after {} retries",
+                            downloaded_bytes,
+                            total.unwrap_or(0),
+                            MAX_TRUNCATED_RETRIES
+                        ));
+                    }
+                }
             }
         }
 
@@ -1108,7 +1170,6 @@ impl Versions {
             return Ok(None);
         }
 
-        // Verification phase
         {
             let mut st = self.status.lock();
             if self.cancel_requested.load(Ordering::SeqCst) {
@@ -1120,7 +1181,7 @@ impl Versions {
         let calculated_sha256 = {
             let mut hasher = Sha256::new();
             let mut file = File::open(&temp_zip)?;
-            let mut buf = [0u8; 1024 * 1024]; // 1 MiB chunks
+            let mut buf = [0u8; 1024 * 1024];
             loop {
                 if self.cancel_requested.load(Ordering::SeqCst) {
                     return Ok(None);
@@ -1143,7 +1204,6 @@ impl Versions {
             ));
         }
 
-        // Extraction phase with cooperative cancellation checkpoints
         {
             let mut st = self.status.lock();
             if self.cancel_requested.load(Ordering::SeqCst) {
@@ -1164,20 +1224,38 @@ impl Versions {
             return Ok(None);
         }
 
-        // Drop temporary download directory
         drop(temp_dl_dir);
 
         // Verify executable is present in extracted archive
-        let staged_exe = find_camoufox_exe(&staging_dir)
-            .ok_or_else(|| anyhow!("camoufox.exe missing in extracted archive for {}", id))?;
+        let (staged_exe, detected_engine) = find_browser_exe(&staging_dir, Some(target_engine))
+            .ok_or_else(|| {
+                let expected_bin = if target_engine == ENGINE_CAMOUWOLF {
+                    "camouwolf.exe"
+                } else {
+                    "camoucat.exe / camoufox.exe"
+                };
+                anyhow!("{expected_bin} missing in extracted archive for {id}")
+            })?;
+        let exe_filename = staged_exe
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| {
+                if detected_engine == ENGINE_CAMOUWOLF {
+                    "camouwolf.exe".to_owned()
+                } else {
+                    "camoucat.exe".to_owned()
+                }
+            });
 
         // Ensure version.json metadata is present
         let ver_file = staged_exe.parent().unwrap_or(&staging_dir).join("version.json");
         if !ver_file.exists() {
-            let (ver_str, build_str) = parse_tag_version(id);
+            let (ver_str, build_str) = parse_tag_version(&tag_name);
+            let major_num = parse_version_key(&tag_name).release.first().copied().unwrap_or(0);
             let metadata = json!({
                 "version": ver_str,
                 "build": build_str,
+                "milestone": major_num,
                 "prerelease": matched.get("prerelease").and_then(Value::as_bool).unwrap_or(false),
                 "sha256": calculated_sha256,
                 "created_at": crate::store::utcnow(),
@@ -1185,7 +1263,6 @@ impl Versions {
             fs::write(&ver_file, serde_json::to_string_pretty(&metadata)?)?;
         }
 
-        // Transition to installing / promotion phase
         {
             let mut st = self.status.lock();
             if self.cancel_requested.load(Ordering::SeqCst) {
@@ -1209,23 +1286,41 @@ impl Versions {
             *cleanup_staging.lock() = Some(staging_dir.clone());
         }
 
-        // Atomic promote to final version path under store operation lock
+        // Atomic promote with backup-rollback if target already exists
         let saved = {
             let _op = self.store.operation.lock();
             let final_target = self.store.versions_dir.join(id);
+            let mut backup_old: Option<PathBuf> = None;
             if final_target.exists() {
-                fs::remove_dir_all(&final_target)?;
+                let old_path = self.store.versions_dir.join(format!(
+                    ".old_{}_{}",
+                    id,
+                    &uuid::Uuid::new_v4().simple().to_string()[..8]
+                ));
+                fs::rename(&final_target, &old_path)?;
+                backup_old = Some(old_path);
             }
-            fs::rename(&staging_dir, &final_target)?;
-            // Promoted successfully: clear staging from cleanup guard
+            if let Err(err) = fs::rename(&staging_dir, &final_target) {
+                if let Some(old_path) = backup_old {
+                    let _ = fs::rename(&old_path, &final_target);
+                }
+                return Err(err.into());
+            }
+            if let Some(old_path) = backup_old {
+                let _ = fs::remove_dir_all(&old_path);
+            }
             cleanup_staging.lock().take();
 
-            let final_exe = final_target.join("camoufox.exe");
-            let _ = crate::runtime::ensure_distribution_policies(&final_exe, "DuckDuckGo");
+            let final_exe = final_target.join(&exe_filename);
+            if detected_engine == ENGINE_CAMOUCAT {
+                let _ = crate::runtime::ensure_distribution_policies(&final_exe, "DuckDuckGo");
+            }
             let record = json!({
                 "id": id,
+                "engine": detected_engine,
+                "tag": tag_name,
                 "name": release_name,
-                "path": final_exe.to_string_lossy(),
+                "path": clean_display_path(&final_exe),
                 "release_url": release_url,
                 "installed_at": crate::store::utcnow(),
                 "status": "installed",
@@ -1241,7 +1336,7 @@ impl Versions {
 
         self.store.log(
             "INFO",
-            &format!("Successfully installed and registered Camoufox {}", id),
+            &format!("Successfully installed and registered {} {}", engine_title(detected_engine), id),
             "",
         )?;
         Ok(Some(saved))
@@ -1257,114 +1352,174 @@ impl Versions {
         }
     }
 
-    /// Check if newer releases are available compared to installed versions.
-    /// Filters for stable non-draft releases for automatic updates; obeys settings and cancel.
+    /// Check if newer releases are available compared to installed versions across active engines.
     pub fn check_updates(&self) -> Result<Value> {
+        self.check_updates_for(None)
+    }
+
+    pub fn check_updates_for(&self, engine_filter: Option<&str>) -> Result<Value> {
         let installed_list = self.installed()?;
-        let current_id = installed_list
-            .first()
-            .and_then(|v| v.get("id"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-
-        let available_list = match self.available() {
-            Ok(list) => list,
-            Err(e) => {
-                let err_msg = e.to_string();
-                let _ = self.store.log(
-                    "WARNING",
-                    &format!("Failed to check for updates: {}", err_msg),
-                    "",
-                );
-                return Ok(json!({
-                    "has_update": false,
-                    "latest_version": Value::Null,
-                    "current_version": current_id,
-                    "error": err_msg,
-                }));
-            }
-        };
-
-        let non_draft: Vec<Value> = available_list
-            .into_iter()
-            .filter(|a| !a.get("draft").and_then(Value::as_bool).unwrap_or(false))
-            .collect();
-
-        let stable_available: Vec<Value> = non_draft
-            .iter()
-            .filter(|a| !a.get("prerelease").and_then(Value::as_bool).unwrap_or(false))
-            .cloned()
-            .collect();
-
-        let mut target_available = if !stable_available.is_empty() {
-            stable_available
-        } else {
-            non_draft
-        };
-
-        if target_available.is_empty() {
-            return Ok(json!({
-                "has_update": false,
-                "latest_version": Value::Null,
-                "current_version": current_id,
-            }));
-        }
-
-        target_available.sort_by(|a, b| version_sort_key(b).cmp(&version_sort_key(a)));
-
-        let latest_available = &target_available[0];
-        let latest_id = latest_available
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-
-        let installed_ids: std::collections::HashSet<&str> = installed_list
-            .iter()
-            .filter_map(|v| v.get("id").and_then(Value::as_str))
-            .collect();
-
-        let has_update = !latest_id.is_empty()
-            && !installed_ids.contains(latest_id)
-            && installed_list
-                .first()
-                .map(|current| version_sort_key(latest_available) > version_sort_key(current))
-                .unwrap_or(true);
-        let mut result = json!({
-            "has_update": has_update,
-            "latest_version": if has_update { latest_available.clone() } else { Value::Null },
-            "current_version": current_id,
-        });
-
-        // Auto-download if enabled in settings
         let settings = self.store.settings().unwrap_or(json!({}));
-        if has_update
-            && settings
-                .get("auto_download_updates")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        {
-            match self.install(latest_id) {
-                Ok(Some(_installed_rec)) => {
-                    result["has_update"] = json!(false);
-                    result["current_version"] = json!(latest_id);
+        let default_engine = normalize_engine(
+            settings
+                .get("default_engine")
+                .and_then(Value::as_str)
+                .unwrap_or(ENGINE_CAMOUCAT),
+        )
+        .unwrap_or(ENGINE_CAMOUCAT);
+
+        let engines_to_check: Vec<&'static str> = match engine_filter.map(str::trim).unwrap_or("") {
+            "" | "all" => {
+                let mut set: Vec<&'static str> = Vec::new();
+                for rec in &installed_list {
+                    let eng = engine_of(rec);
+                    if !set.contains(&eng) {
+                        set.push(eng);
+                    }
                 }
-                Ok(None) => {
-                    // Cancelled: do not mark installed or record error
+                if set.is_empty() {
+                    set.push(default_engine);
+                } else if set.len() > 1 {
+                    // Put default engine first
+                    set.sort_by_key(|&e| if e == default_engine { 0 } else { 1 });
                 }
+                set
+            }
+            other => vec![normalize_engine(other)?],
+        };
+
+        let mut last_result: Option<Value> = None;
+        for target_engine in engines_to_check {
+            let eng_installed: Vec<Value> = installed_list
+                .iter()
+                .filter(|r| engine_of(r) == target_engine)
+                .cloned()
+                .collect();
+            let current_id = eng_installed
+                .first()
+                .and_then(|v| v.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+
+            let available_list = match self.available_for(Some(target_engine)) {
+                Ok(list) => list,
                 Err(e) => {
                     let err_msg = e.to_string();
                     let _ = self.store.log(
                         "WARNING",
-                        &format!("Auto-download update failed: {}", err_msg),
+                        &format!("Failed to check for {} updates: {}", engine_title(target_engine), err_msg),
                         "",
                     );
-                    result["error"] = json!(err_msg);
+                    if last_result.is_none() {
+                        last_result = Some(json!({
+                            "engine": target_engine,
+                            "has_update": false,
+                            "latest_version": Value::Null,
+                            "current_version": current_id,
+                            "error": err_msg,
+                        }));
+                    }
+                    continue;
                 }
+            };
+
+            let non_draft: Vec<Value> = available_list
+                .into_iter()
+                .filter(|a| !a.get("draft").and_then(Value::as_bool).unwrap_or(false))
+                .collect();
+
+            let stable_available: Vec<Value> = non_draft
+                .iter()
+                .filter(|a| !a.get("prerelease").and_then(Value::as_bool).unwrap_or(false))
+                .cloned()
+                .collect();
+
+            let mut target_available = if !stable_available.is_empty() {
+                stable_available
+            } else {
+                non_draft
+            };
+
+            if target_available.is_empty() {
+                if last_result.is_none() {
+                    last_result = Some(json!({
+                        "engine": target_engine,
+                        "has_update": false,
+                        "latest_version": Value::Null,
+                        "current_version": current_id,
+                    }));
+                }
+                continue;
+            }
+
+            target_available.sort_by(|a, b| version_sort_key(b).cmp(&version_sort_key(a)));
+
+            let latest_available = &target_available[0];
+            let latest_id = latest_available
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+
+            let installed_ids: std::collections::HashSet<&str> = eng_installed
+                .iter()
+                .filter_map(|v| v.get("id").and_then(Value::as_str))
+                .collect();
+
+            let has_update = !latest_id.is_empty()
+                && !installed_ids.contains(latest_id)
+                && eng_installed
+                    .first()
+                    .map(|current| version_sort_key(latest_available) > version_sort_key(current))
+                    .unwrap_or(true);
+
+            let mut result = json!({
+                "engine": target_engine,
+                "has_update": has_update,
+                "latest_version": if has_update { latest_available.clone() } else { Value::Null },
+                "current_version": current_id,
+            });
+
+            if has_update
+                && settings
+                    .get("auto_download_updates")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
+                match self.install(latest_id) {
+                    Ok(Some(_installed_rec)) => {
+                        result["has_update"] = json!(false);
+                        result["current_version"] = json!(latest_id);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let err_msg = e.to_string();
+                        let _ = self.store.log(
+                            "WARNING",
+                            &format!("Auto-download update failed: {}", err_msg),
+                            "",
+                        );
+                        result["error"] = json!(err_msg);
+                    }
+                }
+            }
+
+            if has_update || result.get("error").is_some() {
+                return Ok(result);
+            }
+            if last_result.is_none() {
+                last_result = Some(result);
             }
         }
 
-        Ok(result)
+        Ok(last_result.unwrap_or_else(|| {
+            json!({
+                "engine": default_engine,
+                "has_update": false,
+                "latest_version": Value::Null,
+                "current_version": "",
+            })
+        }))
     }
 
     pub fn app_update_status(&self) -> Value {
@@ -1377,13 +1532,14 @@ impl Versions {
                 #[cfg(windows)]
                 {
                     use std::os::windows::process::CommandExt;
-                    let script = format!(
-                        "for /L %i in (1,1,15) do @(move /Y \"{}\" \"{}\" >nul 2>&1 && exit /b 0 || ping 127.0.0.1 -n 2 >nul)",
-                        new_exe.display(),
-                        target_exe.display()
-                    );
                     let _ = std::process::Command::new("cmd.exe")
-                        .args(["/C", &script])
+                        .args([
+                            "/D",
+                            "/C",
+                            "for /L %i in (1,1,30) do @(move /Y \"%CAMOU_UPDATE_SRC%\" \"%CAMOU_UPDATE_DST%\" >nul 2>&1 && exit /b 0 || ping 127.0.0.1 -n 2 >nul)",
+                        ])
+                        .env("CAMOU_UPDATE_SRC", &new_exe)
+                        .env("CAMOU_UPDATE_DST", &target_exe)
                         .creation_flags(0x0800_0000)
                         .spawn();
                 }
@@ -1450,15 +1606,16 @@ impl Versions {
         if resp.status != 200 {
             return Err(anyhow!("GitHub releases trả về mã lỗi {}", resp.status));
         }
-        let mut body_str = String::new();
-        let mut reader = resp.body;
-        reader.read_to_string(&mut body_str)?;
+        let body_str = read_bounded_string(resp.body, MAX_METADATA_HTTP_BYTES)?;
         let releases_data: Value = serde_json::from_str(&body_str)?;
         let mut candidates: Vec<&Value> = releases_data
             .as_array()
             .map(|arr| {
                 arr.iter()
-                    .filter(|r| !r.get("draft").and_then(Value::as_bool).unwrap_or(false))
+                    .filter(|r| {
+                        !r.get("draft").and_then(Value::as_bool).unwrap_or(false)
+                            && !r.get("prerelease").and_then(Value::as_bool).unwrap_or(false)
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -1508,10 +1665,8 @@ impl Versions {
             .and_then(Value::as_str)
             .unwrap_or("");
         let parsed_url = Url::parse(asset_url).context("URL tải bản cập nhật không hợp lệ")?;
-        let is_test_allowed = cfg!(test)
-            && matches!(parsed_url.host_str(), Some("127.0.0.1" | "localhost" | "example.com"));
-        if parsed_url.scheme() != "https" && !is_test_allowed {
-            return Err(anyhow!("URL tải bản cập nhật bắt buộc phải dùng HTTPS"));
+        if !is_allowed_download_url(&parsed_url) {
+            return Err(anyhow!("URL tải bản cập nhật không hợp lệ hoặc không dùng HTTPS"));
         }
 
         let mut expected_sha256 = String::new();
@@ -1526,28 +1681,31 @@ impl Versions {
                 n.eq_ignore_ascii_case("SHA256SUMS.txt")
                     || n.eq_ignore_ascii_case(&format!("{asset_name}.sha256"))
             }) {
+                let sums_name = sums_asset.get("name").and_then(Value::as_str).unwrap_or("");
                 if let Some(sums_url) = sums_asset.get("browser_download_url").and_then(Value::as_str) {
-                    if let Ok(s_resp) = self.transport.execute(HttpRequest {
-                        url: sums_url.to_string(),
-                        headers: vec![("User-Agent".to_string(), "CamouManager".to_string())],
-                    }) {
-                        if s_resp.status == 200 {
-                            let mut text = String::new();
-                            let mut r = s_resp.body;
-                            if r.read_to_string(&mut text).is_ok() {
-                                static SHA_RE: LazyLock<regex::Regex> =
-                                    LazyLock::new(|| regex::Regex::new(r"(?i)\b[a-f0-9]{64}\b").unwrap());
-                                for line in text.lines() {
-                                    if line.contains(asset_name) {
-                                        if let Some(m) = SHA_RE.find(line) {
-                                            expected_sha256 = m.as_str().to_lowercase();
-                                            break;
+                    if Url::parse(sums_url).is_ok_and(|u| is_allowed_download_url(&u)) {
+                        if let Ok(s_resp) = self.transport.execute(HttpRequest {
+                            url: sums_url.to_string(),
+                            headers: vec![("User-Agent".to_string(), "CamouManager".to_string())],
+                        }) {
+                            if s_resp.status == 200 {
+                                if let Ok(text) = read_bounded_string(s_resp.body, MAX_SHA_HTTP_BYTES) {
+                                    static SHA_RE: LazyLock<regex::Regex> =
+                                        LazyLock::new(|| regex::Regex::new(r"(?i)\b[a-f0-9]{64}\b").unwrap());
+                                    for line in text.lines() {
+                                        if line.contains(asset_name) {
+                                            if let Some(m) = SHA_RE.find(line) {
+                                                expected_sha256 = m.as_str().to_lowercase();
+                                                break;
+                                            }
                                         }
                                     }
-                                }
-                                if expected_sha256.is_empty() {
-                                    if let Some(m) = SHA_RE.find(&text) {
-                                        expected_sha256 = m.as_str().to_lowercase();
+                                    if expected_sha256.is_empty()
+                                        && sums_name.eq_ignore_ascii_case(&format!("{asset_name}.sha256"))
+                                    {
+                                        if let Some(m) = SHA_RE.find(&text) {
+                                            expected_sha256 = m.as_str().to_lowercase();
+                                        }
                                     }
                                 }
                             }
@@ -1612,16 +1770,21 @@ impl Versions {
         let target_exe = std::env::current_exe()?;
 
         let new_exe = target_exe.with_extension("exe.new");
+        crate::files::reject_link(&new_exe)?;
         let mut archive = zip::ZipArchive::new(File::open(&zip_path)?)?;
         let mut found_exe = false;
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i)?;
             let entry_name = entry.name().rsplit(['/', '\\']).next().unwrap_or("");
             if entry_name.eq_ignore_ascii_case("CamouManager.exe") {
+                if entry.size() > MAX_APP_EXE_BYTES {
+                    return Err(anyhow!("CamouManager.exe trong gói cập nhật vượt giới hạn kích thước"));
+                }
                 let mut out = File::create(&new_exe)?;
-                let copied = std::io::copy(&mut entry, &mut out)?;
+                let mut limited = (&mut entry).take(MAX_APP_EXE_BYTES + 1);
+                let copied = std::io::copy(&mut limited, &mut out)?;
                 out.flush()?;
-                if copied < 2 {
+                if copied < 2 || copied > MAX_APP_EXE_BYTES {
                     let _ = fs::remove_file(&new_exe);
                     return Err(anyhow!("Tệp CamouManager.exe trong gói cập nhật bị hỏng"));
                 }
@@ -1670,21 +1833,109 @@ impl Versions {
     }
 }
 
-/// Recursively locate camoufox.exe inside a directory.
-fn find_camoufox_exe(root: &Path) -> Option<PathBuf> {
-    if let Ok(entries) = fs::read_dir(root) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() && entry.file_name() == "camoufox.exe" {
-                return Some(path);
-            } else if path.is_dir() && !entry.file_name().to_string_lossy().starts_with('.') {
-                if let Some(found) = find_camoufox_exe(&path) {
-                    return Some(found);
+/// Synchronize installed browser versions on disk (`versions/`) into SQLite and return them sorted newest first.
+pub fn sync_installed_versions(store: &crate::store::Store) -> Result<Vec<Value>> {
+    if store.versions_dir.exists() {
+        let existing_list = store.list("versions")?;
+        let existing_map: HashMap<String, Value> = existing_list
+            .into_iter()
+            .filter_map(|r| {
+                let id = r.get("id").and_then(Value::as_str)?.to_owned();
+                Some((id, r))
+            })
+            .collect();
+
+        if let Ok(entries) = fs::read_dir(&store.versions_dir) {
+            for entry in entries.flatten() {
+                let child = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !child.is_dir() || name.starts_with('.') {
+                    continue;
                 }
+                if crate::store::safe_component(&name).is_err()
+                    || crate::files::reject_link(&child).is_err()
+                {
+                    continue;
+                }
+                let Some((exe_path, detected_engine)) = find_browser_exe(&child, None) else {
+                    continue;
+                };
+                let clean_path = clean_display_path(&exe_path);
+
+                if let Some(existing) = existing_map.get(&name) {
+                    let p_str = existing.get("path").and_then(Value::as_str).unwrap_or("");
+                    let existing_eng = existing.get("engine").and_then(Value::as_str).unwrap_or("");
+                    if Path::new(p_str).is_file()
+                        && existing_eng == detected_engine
+                        && !p_str.starts_with(r"\\?\")
+                    {
+                        continue;
+                    }
+                }
+
+                let mut ver_info = serde_json::Map::new();
+                let ver_file = exe_path.parent().unwrap_or(&child).join("version.json");
+                if ver_file.is_file() {
+                    if let Ok(content) = fs::read_to_string(&ver_file) {
+                        if let Ok(Value::Object(map)) = serde_json::from_str(&content) {
+                            ver_info = map;
+                        }
+                    }
+                }
+
+                let raw_label = ver_info
+                    .get("build")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        ver_info
+                            .get("version")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_else(|| strip_engine_prefix(&name));
+
+                let existing_meta = existing_map.get(&name);
+                let display_name = existing_meta
+                    .and_then(|e| e.get("name").and_then(Value::as_str))
+                    .filter(|s| !s.trim().is_empty() && !s.starts_with("Camoufox "))
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("{} {}", engine_title(detected_engine), raw_label));
+
+                let record = json!({
+                    "id": name,
+                    "engine": detected_engine,
+                    "tag": strip_engine_prefix(&name),
+                    "name": display_name,
+                    "path": clean_path,
+                    "release_url": existing_meta
+                        .and_then(|e| e.get("release_url").and_then(Value::as_str))
+                        .unwrap_or(""),
+                    "installed_at": existing_meta
+                        .and_then(|e| e.get("installed_at").and_then(Value::as_str))
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(crate::store::utcnow),
+                    "status": "installed",
+                });
+                let _ = store.put("versions", record);
             }
         }
     }
-    None
+
+    let mut valid: Vec<Value> = store
+        .list("versions")?
+        .into_iter()
+        .filter(|r| {
+            let p = r.get("path").and_then(Value::as_str).unwrap_or("");
+            Path::new(p).is_file()
+        })
+        .collect();
+
+    valid.sort_by(|a, b| version_sort_key(b).cmp(&version_sort_key(a)));
+    Ok(valid)
 }
 
 #[cfg(test)]
@@ -1921,7 +2172,7 @@ pub mod tests {
 
         let transport = Arc::new(MockTransport::new(move |req| {
             reqs_c.lock().push(req.clone());
-            if req.url == GITHUB_RELEASES_URL {
+            if req.url == CAMOUCAT_RELEASES_URL {
                 let rel = json!([{
                     "tag_name": "v135.0.0-beta.1",
                     "name": "Camoufox v135.0.0-beta.1",
@@ -2031,7 +2282,7 @@ pub mod tests {
         let zip_bytes_c = zip_bytes.clone();
 
         let transport = Arc::new(MockTransport::new(move |req| {
-            if req.url == GITHUB_RELEASES_URL {
+            if req.url == CAMOUCAT_RELEASES_URL {
                 let rel = json!([{
                     "tag_name": "v135.0.0-beta.2",
                     "name": "Camoufox v135.0.0-beta.2",
@@ -2118,7 +2369,7 @@ pub mod tests {
         let zip_bytes_c = zip_bytes.clone();
 
         let transport = Arc::new(MockTransport::new(move |req| {
-            if req.url == GITHUB_RELEASES_URL {
+            if req.url == CAMOUCAT_RELEASES_URL {
                 let rel = json!([{
                     "tag_name": "v135.0.0-badrange",
                     "name": "Camoufox v135.0.0-badrange",
@@ -2218,7 +2469,7 @@ pub mod tests {
         let zip_bytes_c = zip_bytes.clone();
 
         let transport = Arc::new(MockTransport::new(move |req| {
-            if req.url == GITHUB_RELEASES_URL {
+            if req.url == CAMOUCAT_RELEASES_URL {
                 let rel = json!([{
                     "tag_name": "v135.0.0-chunked",
                     "name": "Camoufox v135.0.0-chunked",
@@ -2310,7 +2561,7 @@ pub mod tests {
         let zip_bytes_c = zip_bytes.clone();
 
         let transport = Arc::new(MockTransport::new(move |req| {
-            if req.url == GITHUB_RELEASES_URL {
+            if req.url == CAMOUCAT_RELEASES_URL {
                 let rel = json!([{
                     "tag_name": "v135.0.0-beta.3",
                     "name": "Camoufox v135.0.0-beta.3",
@@ -2387,7 +2638,7 @@ pub mod tests {
         let transfer_gate_c = transfer_gate.clone();
 
         let transport = Arc::new(MockTransport::new(move |req| {
-            if req.url == GITHUB_RELEASES_URL {
+            if req.url == CAMOUCAT_RELEASES_URL {
                 let rel = json!([{
                     "tag_name": "v135.0.0-pausedcancel",
                     "name": "Camoufox v135.0.0-pausedcancel",
@@ -2473,7 +2724,7 @@ pub mod tests {
         let zip_bytes_c = zip_bytes.clone();
 
         let transport = Arc::new(MockTransport::new(move |req| {
-            if req.url == GITHUB_RELEASES_URL {
+            if req.url == CAMOUCAT_RELEASES_URL {
                 let rel = json!([{
                     "tag_name": "v135.0.0-concurrent",
                     "name": "Camoufox v135.0.0-concurrent",
@@ -2550,7 +2801,7 @@ pub mod tests {
         let cleanup_release_c = cleanup_release.clone();
 
         let transport = Arc::new(MockTransport::new(move |req| {
-            if req.url == GITHUB_RELEASES_URL {
+            if req.url == CAMOUCAT_RELEASES_URL {
                 let rel = json!([{
                     "tag_name": "v135.0.0-race",
                     "name": "Camoufox v135.0.0-race",
@@ -2628,7 +2879,7 @@ pub mod tests {
         let zip_bytes_c = zip_bytes.clone();
 
         let transport = Arc::new(MockTransport::new(move |req| {
-            if req.url == GITHUB_RELEASES_URL {
+            if req.url == CAMOUCAT_RELEASES_URL {
                 let rel = json!([{
                     "tag_name": "v135.0.0-badsha",
                     "name": "Camoufox v135.0.0-badsha",
@@ -2679,7 +2930,7 @@ pub mod tests {
 
         let transport = Arc::new(MockTransport::new(move |req| {
             requested_urls_c.lock().push(req.url.clone());
-            if req.url == GITHUB_RELEASES_URL {
+            if req.url == CAMOUCAT_RELEASES_URL {
                 let releases = json!([
                     {
                         "tag_name": "v135.0.0-absent",
@@ -2791,7 +3042,7 @@ pub mod tests {
 
         let transport = Arc::new(MockTransport::new(move |req| {
             requested_urls_c.lock().push(req.url.clone());
-            if req.url == GITHUB_RELEASES_URL {
+            if req.url == CAMOUCAT_RELEASES_URL {
                 let releases = json!([
                     {
                         "tag_name": "v135.0.0-companion",
@@ -2864,7 +3115,7 @@ pub mod tests {
         let transfer_gate_c = transfer_gate.clone();
 
         let transport = Arc::new(MockTransport::new(move |req| {
-            if req.url == GITHUB_RELEASES_URL {
+            if req.url == CAMOUCAT_RELEASES_URL {
                 let rel = json!([{
                     "tag_name": "v135.0.0-autoupdate",
                     "name": "Camoufox v135.0.0-autoupdate",
@@ -2931,7 +3182,7 @@ pub mod tests {
         let zip_bytes_c = zip_bytes.clone();
 
         let transport = Arc::new(MockTransport::new(move |req| {
-            if req.url == GITHUB_RELEASES_URL {
+            if req.url == CAMOUCAT_RELEASES_URL {
                 let rel = releases_c.lock().clone();
                 return Ok(HttpResponse {
                     status: 200,
@@ -3100,7 +3351,7 @@ pub mod tests {
         let expected_hash = hex::encode(hasher.finalize()).to_lowercase();
 
         let transport = Arc::new(MockTransport::new(move |req| {
-            if req.url == GITHUB_RELEASES_URL {
+            if req.url == CAMOUCAT_RELEASES_URL {
                 let rel = json!([
                     {
                         "tag_name": "v156.0.1",
@@ -3307,6 +3558,143 @@ pub mod tests {
         assert_eq!(st["latest_version"], "v99.0.0");
         assert_eq!(fs::read(&exe_path)?, b"MZ-new-binary-v99");
         assert_eq!(fs::read(exe_path.with_extension("exe.old"))?, b"MZ-old-binary");
+        Ok(())
+    }
+
+    #[test]
+    fn test_chromium_four_part_version_sort_key() {
+        let older = json!({"id": "camouwolf-v135.0.7049.95"});
+        let newer = json!({"id": "camouwolf-v135.0.7049.115"});
+        let pre = json!({"id": "camouwolf-v135.0.7049.115-beta.1"});
+        assert!(version_sort_key(&newer) > version_sort_key(&older));
+        assert!(version_sort_key(&newer) > version_sort_key(&pre));
+        assert!(version_sort_key(&pre) > version_sort_key(&older));
+    }
+
+    #[test]
+    fn test_is_allowed_download_url() {
+        for good in [
+            "https://github.com/daijro/camoucat/releases/download/v159.0/app.zip",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1.zip",
+            "https://objects.githubusercontent.com/some/object.zip",
+            "https://api.github.com/repos/CamouBrowser/camouwolf/releases",
+        ] {
+            let u = Url::parse(good).unwrap();
+            assert!(is_allowed_download_url(&u), "expected allowed URL: {good}");
+        }
+        for bad in [
+            "http://github.com/daijro/camoucat/releases/download/v159.0/app.zip",
+            "https://evil.invalid/app.zip",
+            "https://user:pass@github.com/daijro/camoucat/releases/download/v159.0/app.zip",
+            "https://token@objects.githubusercontent.com/object.zip",
+        ] {
+            let u = Url::parse(bad).unwrap();
+            assert!(!is_allowed_download_url(&u), "expected rejected URL: {bad}");
+        }
+    }
+
+    #[test]
+    fn test_sync_installed_versions_multi_engine_and_clean_paths() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let store = Arc::new(crate::store::Store::open(temp_dir.path())?);
+
+        let cat_dir = store.versions_dir.join("v159.0-beta.43");
+        fs::create_dir_all(&cat_dir)?;
+        fs::write(cat_dir.join("camoucat.exe"), b"cat")?;
+
+        let legacy_dir = store.versions_dir.join("v156.0-beta.36");
+        fs::create_dir_all(&legacy_dir)?;
+        fs::write(legacy_dir.join("camoufox.exe"), b"fox")?;
+
+        let wolf_dir = store.versions_dir.join("camouwolf-v135.0.7049.115");
+        fs::create_dir_all(&wolf_dir)?;
+        fs::write(wolf_dir.join("camouwolf.exe"), b"wolf")?;
+
+        // Simulate legacy stored version with verbatim UNC prefix so sync cleans it
+        store.put(
+            "versions",
+            json!({
+                "id": "camouwolf-v135.0.7049.115",
+                "engine": ENGINE_CAMOUWOLF,
+                "path": format!(r"\\?\{}", wolf_dir.join("camouwolf.exe").display()),
+            }),
+        )?;
+
+        let installed = sync_installed_versions(&store)?;
+        assert_eq!(installed.len(), 3);
+
+        let find = |id: &str| {
+            installed
+                .iter()
+                .find(|v| v.get("id").and_then(Value::as_str) == Some(id))
+                .cloned()
+                .unwrap()
+        };
+        let cat = find("v159.0-beta.43");
+        assert_eq!(cat["engine"], ENGINE_CAMOUCAT);
+        assert!(!cat["path"].as_str().unwrap().starts_with(r"\\?\"));
+
+        let legacy = find("v156.0-beta.36");
+        assert_eq!(legacy["engine"], ENGINE_CAMOUCAT);
+
+        let wolf = find("camouwolf-v135.0.7049.115");
+        assert_eq!(wolf["engine"], ENGINE_CAMOUWOLF);
+        assert!(!wolf["path"].as_str().unwrap().starts_with(r"\\?\"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_available_for_engine_filtering() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let store = Arc::new(crate::store::Store::open(temp_dir.path())?);
+        let transport = Arc::new(MockTransport::new(|req: &HttpRequest| {
+            let body = if req.url == CAMOUCAT_RELEASES_URL {
+                json!([{
+                    "tag_name": "v159.0-beta.43",
+                    "name": "Camoucat v159.0-beta.43",
+                    "html_url": "https://github.com/daijro/camoucat/releases/tag/v159.0-beta.43",
+                    "prerelease": true,
+                    "draft": false,
+                    "assets": [{
+                        "name": "camoucat-159.0-beta.43-win.x86_64.zip",
+                        "browser_download_url": "https://example.com/cat.zip",
+                        "size": 1024
+                    }]
+                }])
+            } else if req.url == CAMOUWOLF_RELEASES_URL {
+                json!([{
+                    "tag_name": "v135.0.7049.115",
+                    "name": "Camouwolf v135.0.7049.115",
+                    "html_url": "https://github.com/CamouBrowser/camouwolf/releases/tag/v135.0.7049.115",
+                    "prerelease": false,
+                    "draft": false,
+                    "assets": [{
+                        "name": "camouwolf-win-x86_64.zip",
+                        "browser_download_url": "https://example.com/wolf.zip",
+                        "size": 2048
+                    }]
+                }])
+            } else {
+                return Err(anyhow!("unexpected url: {}", req.url));
+            };
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: Box::new(std::io::Cursor::new(body.to_string().into_bytes())),
+            })
+        }));
+
+        let versions = Versions::with_transport(store, transport);
+        let all = versions.available_for(Some("all"))?;
+        assert_eq!(all.len(), 2);
+        let cats = versions.available_for(Some("camoucat"))?;
+        assert_eq!(cats.len(), 1);
+        assert_eq!(cats[0]["id"], "v159.0-beta.43");
+        assert_eq!(cats[0]["engine"], ENGINE_CAMOUCAT);
+        let wolves = versions.available_for(Some("camouwolf"))?;
+        assert_eq!(wolves.len(), 1);
+        assert_eq!(wolves[0]["id"], "camouwolf-v135.0.7049.115");
+        assert_eq!(wolves[0]["engine"], ENGINE_CAMOUWOLF);
         Ok(())
     }
 }

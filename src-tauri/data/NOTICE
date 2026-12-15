@@ -1,7 +1,7 @@
 Third-Party Data & Model Attributions
 =====================================
 
-1. Camoufox Fingerprint Catalogs, Presets, and Property Definitions
+1. Camoucat & Camouwolf Fingerprint Catalogs, Presets, and Property Definitions
    - Files:
      - fonts.json
      - essential-fonts.json
@@ -14,8 +14,16 @@ Third-Party Data & Model Attributions
      - fingerprint-presets-v150.json
      - fpgen-model.json
      - properties.json
-   - Source: https://github.com/daijro/camoufox
-   - Copyright (c) 2024-2026 daijro and the Camoufox contributors
+     - camouwolf-properties.json
+     - camouwolf-bundle-fonts.json
+     - camouwolf-chrome-languages.json
+     - camouwolf-system-colors.json
+     - camouwolf-launcher-constants.json
+   - Sources:
+     - https://github.com/daijro/camoucat
+     - https://github.com/CamouBrowser/camoucore
+     - https://github.com/CamouBrowser/camouwolf
+   - Copyright (c) 2024-2026 daijro and the Camoufox / Camoucat / CamouBrowser contributors
    - License: MIT License (see LICENSE-CAMOUFOX)
 
 2. Fingerprint Generator (fpgen) Bayesian Network Model Data (model-2/2026)

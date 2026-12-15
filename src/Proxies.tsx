@@ -11,6 +11,7 @@ import {
   EmptyState,
 } from './components';
 import { useI18n } from './i18n';
+import { maskServerString } from './utils';
 
 export default function Proxies({ snapshot, onRefresh, onMessage }: PageProps) {
   const { t } = useI18n();
@@ -18,8 +19,10 @@ export default function Proxies({ snapshot, onRefresh, onMessage }: PageProps) {
   const [editProxy, setEditProxy] = useState<Proxy | null | undefined>(undefined);
   const [importOpen, setImportOpen] = useState(false);
   const [deleteProxyId, setDeleteProxyId] = useState<string | null>(null);
+  const [deletingSingle, setDeletingSingle] = useState(false);
   const [checkingAll, setCheckingAll] = useState(false);
   const [checkingId, setCheckingId] = useState<string | null>(null);
+  const [togglingId, setTogglingId] = useState<string | null>(null);
   const [updatingSetting, setUpdatingSetting] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
@@ -94,6 +97,7 @@ export default function Proxies({ snapshot, onRefresh, onMessage }: PageProps) {
   // Check a single proxy
   const handleCheckSingle = useCallback(
     async (pxId: string) => {
+      if (checkingId !== null) return;
       setCheckingId(pxId);
       try {
         const res = await request<ProxyCheck>('proxy.check', { id: pxId });
@@ -127,12 +131,14 @@ export default function Proxies({ snapshot, onRefresh, onMessage }: PageProps) {
         setCheckingId(null);
       }
     },
-    [onRefresh, onMessage, t]
+    [checkingId, onRefresh, onMessage, t]
   );
 
   // Toggle enabled/disabled state (backend merges existing record so credentials are not lost)
   const handleToggleEnabled = useCallback(
     async (px: Proxy) => {
+      if (togglingId === px.id) return;
+      setTogglingId(px.id);
       try {
         await request('proxy.save', {
           data: {
@@ -149,14 +155,17 @@ export default function Proxies({ snapshot, onRefresh, onMessage }: PageProps) {
           ),
           'error'
         );
+      } finally {
+        setTogglingId(null);
       }
     },
-    [onRefresh, onMessage, t]
+    [onRefresh, onMessage, t, togglingId]
   );
 
   // Delete proxy confirmation
   const handleConfirmDelete = useCallback(async () => {
-    if (!deleteProxyId) return;
+    if (!deleteProxyId || deletingSingle) return;
+    setDeletingSingle(true);
     try {
       await request('proxy.delete', { id: deleteProxyId });
       setDeleteProxyId(null);
@@ -170,8 +179,10 @@ export default function Proxies({ snapshot, onRefresh, onMessage }: PageProps) {
         ),
         'error'
       );
+    } finally {
+      setDeletingSingle(false);
     }
-  }, [deleteProxyId, onRefresh, onMessage, t]);
+  }, [deleteProxyId, deletingSingle, onRefresh, onMessage, t]);
 
   const toggleProxySelection = useCallback((id: string) => {
     setSelectedIds((prev) => {
@@ -194,7 +205,7 @@ export default function Proxies({ snapshot, onRefresh, onMessage }: PageProps) {
 
   const handleBulkDelete = useCallback(async () => {
     const ids = Array.from(selectedIds);
-    if (ids.length === 0) return;
+    if (ids.length === 0 || bulkDeleting) return;
     setBulkDeleting(true);
     try {
       const res = await request<{ deleted: number; errors: { id: string; message: string }[] }>('proxy.delete_many', { ids });
@@ -280,25 +291,13 @@ export default function Proxies({ snapshot, onRefresh, onMessage }: PageProps) {
     [onRefresh, onMessage, t]
   );
 
-  // Helper to mask passwords in raw server strings (e.g. socks5://user:pass@host:port)
-  const maskServerString = (server: string): string => {
-    if (!server.includes('@')) return server;
-    const parts = server.split('@');
-    const authPart = parts[0];
-    const hostPart = parts.slice(1).join('@');
-    if (authPart.includes('://')) {
-      const scheme = authPart.split('://')[0];
-      return `${scheme}://***:***@${hostPart}`;
-    }
-    return `***:***@${hostPart}`;
-  };
-
   // Helper to determine protocol label
   const getProtocolLabel = (server: string): string => {
-    const s = server.toLowerCase();
-    if (s.startsWith('socks5')) return 'SOCKS5';
-    if (s.startsWith('socks4')) return 'SOCKS4';
-    if (s.startsWith('http')) return 'HTTP';
+    const s = server.trim().toLowerCase();
+    if (s.startsWith('socks5://') || s.startsWith('socks5h://') || s.startsWith('socks5')) return 'SOCKS5';
+    if (s.startsWith('socks4://') || s.startsWith('socks4a://') || s.startsWith('socks4')) return 'SOCKS4';
+    if (s.startsWith('https://')) return 'HTTPS';
+    if (s.startsWith('http://')) return 'HTTP';
     return 'PROXY';
   };
 
@@ -313,7 +312,8 @@ export default function Proxies({ snapshot, onRefresh, onMessage }: PageProps) {
         render: (px) => (
           <input
             type="checkbox"
-            aria-label={t(`Chọn proxy ${px.name || px.server}`, `Select proxy ${px.name || px.server}`)}
+            className="cm-checkbox"
+            aria-label={t(`Chọn proxy ${px.name || maskServerString(px.server)}`, `Select proxy ${px.name || maskServerString(px.server)}`)}
             checked={selectedIds.has(px.id)}
             onChange={() => toggleProxySelection(px.id)}
             onClick={(e) => e.stopPropagation()}
@@ -324,21 +324,27 @@ export default function Proxies({ snapshot, onRefresh, onMessage }: PageProps) {
         key: 'name',
         header: t('Tên proxy', 'Proxy Name'),
         width: 170,
-        render: (px) => (
-          <span style={{ fontWeight: 600 }} title={px.name}>
-            {px.name || px.server}
-          </span>
-        ),
+        render: (px) => {
+          const displayName = px.name || maskServerString(px.server);
+          return (
+            <span className="cm-cell-truncate" style={{ fontWeight: 600 }} title={displayName}>
+              {displayName}
+            </span>
+          );
+        },
       },
       {
         key: 'server',
         header: t('Máy chủ', 'Server'),
         flex: 1.5,
-        render: (px) => (
-          <span title={px.server} style={{ fontFamily: 'Consolas, monospace', fontSize: '12px' }}>
-            {maskServerString(px.server)}
-          </span>
-        ),
+        render: (px) => {
+          const masked = maskServerString(px.server);
+          return (
+            <span className="cm-cell-truncate" title={masked} style={{ fontFamily: 'Consolas, monospace', fontSize: '12px' }}>
+              {masked}
+            </span>
+          );
+        },
       },
       {
         key: 'type',
@@ -398,6 +404,7 @@ export default function Proxies({ snapshot, onRefresh, onMessage }: PageProps) {
           <input
             type="checkbox"
             className="cm-checkbox"
+            disabled={togglingId === px.id}
             checked={px.enabled !== false}
             onChange={() => handleToggleEnabled(px)}
             title={px.enabled ? t('Đang kích hoạt', 'Enabled') : t('Đã vô hiệu hóa', 'Disabled')}
@@ -416,7 +423,7 @@ export default function Proxies({ snapshot, onRefresh, onMessage }: PageProps) {
               size="sm"
               variant="secondary"
               loading={checkingId === px.id}
-              disabled={checkingId === px.id}
+              disabled={checkingId !== null}
               onClick={() => handleCheckSingle(px.id)}
             >
               {t('Test', 'Test')}
@@ -424,6 +431,7 @@ export default function Proxies({ snapshot, onRefresh, onMessage }: PageProps) {
             <Button
               size="sm"
               variant="secondary"
+              disabled={deletingSingle}
               onClick={() => setEditProxy(px)}
             >
               {t('Sửa', 'Edit')}
@@ -431,6 +439,7 @@ export default function Proxies({ snapshot, onRefresh, onMessage }: PageProps) {
             <Button
               size="sm"
               variant="danger"
+              disabled={deletingSingle}
               onClick={() => setDeleteProxyId(px.id)}
             >
               {t('Xóa', 'Delete')}
@@ -439,7 +448,7 @@ export default function Proxies({ snapshot, onRefresh, onMessage }: PageProps) {
         ),
       },
     ],
-    [usageMap, checkingId, handleCheckSingle, handleToggleEnabled, selectedIds, toggleProxySelection, t]
+    [usageMap, checkingId, togglingId, deletingSingle, handleCheckSingle, handleToggleEnabled, selectedIds, toggleProxySelection, t]
   );
 
   const totalProxies = (snapshot.proxies || []).length;
@@ -509,7 +518,7 @@ export default function Proxies({ snapshot, onRefresh, onMessage }: PageProps) {
             <option value="">{t('Không (Trực tiếp)', 'None (Direct)')}</option>
             {(snapshot.proxies || []).map((px) => (
               <option key={px.id} value={px.id}>
-                {px.name || px.server}
+                {px.name || maskServerString(px.server)}
               </option>
             ))}
           </select>
@@ -602,8 +611,11 @@ export default function Proxies({ snapshot, onRefresh, onMessage }: PageProps) {
         confirmText={t('Xóa proxy', 'Delete Proxy')}
         cancelText={t('Hủy bỏ', 'Cancel')}
         variant="danger"
+        loading={deletingSingle}
         onConfirm={handleConfirmDelete}
-        onCancel={() => setDeleteProxyId(null)}
+        onCancel={() => {
+          if (!deletingSingle) setDeleteProxyId(null);
+        }}
       />
 
       <ConfirmDialog
@@ -618,7 +630,9 @@ export default function Proxies({ snapshot, onRefresh, onMessage }: PageProps) {
         variant="danger"
         loading={bulkDeleting}
         onConfirm={handleBulkDelete}
-        onCancel={() => setBulkDeleteOpen(false)}
+        onCancel={() => {
+          if (!bulkDeleting) setBulkDeleteOpen(false);
+        }}
       />
     </div>
   );
@@ -652,9 +666,10 @@ function ProxyEditModal({ proxy, onClose, onSaved, onMessage }: ProxyEditModalPr
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
 
-  const hasExistingPassword = isEdit && (proxy?.has_password || proxy?.has_credentials);
+  const hasExistingPassword = isEdit && Boolean(proxy?.has_password);
 
   const handleTest = async () => {
+    if (testing || saving) return;
     const srv = server.trim();
     if (!srv) {
       setTestResult({
@@ -712,6 +727,7 @@ function ProxyEditModal({ proxy, onClose, onSaved, onMessage }: ProxyEditModalPr
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving || testing) return;
     const srv = server.trim();
     if (!srv) {
       onMessage(t('Vui lòng nhập địa chỉ máy chủ proxy.', 'Please enter the proxy server address.'), 'warning');
@@ -721,7 +737,7 @@ function ProxyEditModal({ proxy, onClose, onSaved, onMessage }: ProxyEditModalPr
     setSaving(true);
     try {
       const data: Record<string, unknown> = {
-        name: name.trim() || srv,
+        name: name.trim() || maskServerString(srv),
         server: srv,
         enabled,
       };
@@ -769,7 +785,9 @@ function ProxyEditModal({ proxy, onClose, onSaved, onMessage }: ProxyEditModalPr
     <Modal
       busy={saving || testing}
       title={isEdit ? t('Chỉnh sửa Proxy', 'Edit Proxy') : t('Thêm Proxy Mới', 'Add New Proxy')}
-      onClose={onClose}
+      onClose={() => {
+        if (!saving && !testing) onClose();
+      }}
       width={520}
       footer={
         <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%' }}>
@@ -783,10 +801,10 @@ function ProxyEditModal({ proxy, onClose, onSaved, onMessage }: ProxyEditModalPr
           </Button>
 
           <div style={{ display: 'flex', gap: '8px' }}>
-            <Button variant="secondary" disabled={saving} onClick={onClose}>
+            <Button variant="secondary" disabled={saving || testing} onClick={onClose}>
               {t('Hủy bỏ', 'Cancel')}
             </Button>
-            <Button variant="primary" loading={saving} disabled={saving} onClick={handleSave}>
+            <Button variant="primary" loading={saving} disabled={saving || testing} onClick={handleSave}>
               {t('Lưu proxy', 'Save Proxy')}
             </Button>
           </div>
@@ -926,6 +944,7 @@ function ProxyImportModal({ onClose, onImported, onMessage }: ProxyImportModalPr
   const [importing, setImporting] = useState(false);
 
   const handleImport = async () => {
+    if (importing) return;
     const raw = text.trim();
     if (!raw) {
       onMessage(t('Vui lòng dán danh sách proxy cần nhập.', 'Please paste the proxy list to import.'), 'warning');
@@ -957,6 +976,7 @@ function ProxyImportModal({ onClose, onImported, onMessage }: ProxyImportModalPr
   };
 
   const handleImportFile = async () => {
+    if (importing) return;
     try {
       const chosen = await openPath({
         filters: [
@@ -994,7 +1014,9 @@ function ProxyImportModal({ onClose, onImported, onMessage }: ProxyImportModalPr
     <Modal
       busy={importing}
       title={t('Nhập danh sách Proxy', 'Bulk Import Proxies')}
-      onClose={onClose}
+      onClose={() => {
+        if (!importing) onClose();
+      }}
       width={600}
       footer={
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px', width: '100%', flexWrap: 'wrap' }}>
@@ -1031,6 +1053,7 @@ function ProxyImportModal({ onClose, onImported, onMessage }: ProxyImportModalPr
           className="cm-textarea"
           style={{ minHeight: '180px', fontFamily: 'Consolas, monospace', fontSize: '12px' }}
           placeholder={"192.168.1.100:8080:username:password\nsocks5://127.0.0.1:1080\nproxy.example.com:3128"}
+          disabled={importing}
           value={text}
           onChange={(e) => setText(e.target.value)}
         />

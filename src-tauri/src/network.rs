@@ -13,6 +13,17 @@ use std::{
 
 pub const ALLOWED_SCHEMES: &[&str] = &["http", "https", "socks5", "socks5h"];
 
+fn looks_like_host(segment: &str) -> bool {
+    let s = segment.trim();
+    if s.is_empty() || s.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let unbracketed = s.strip_prefix('[').and_then(|v| v.strip_suffix(']')).unwrap_or(s);
+    unbracketed.parse::<IpAddr>().is_ok()
+        || s.contains('.')
+        || s.eq_ignore_ascii_case("localhost")
+}
+
 pub fn format_host_port(host: &str, port: u16) -> String {
     let h = host.trim();
     if h.contains(':') && !h.starts_with('[') && !h.ends_with(']') {
@@ -128,18 +139,27 @@ pub fn parse_proxy_line(line: &str) -> Result<Value> {
         port = p_cand;
     } else {
         let parts: Vec<&str> = clean.split(':').collect();
-        if parts.len() == 4 && parts[1].parse::<u16>().is_ok_and(|port| port > 0) {
+        let p1_port = (parts.len() == 4 && parts[1].chars().all(|c| c.is_ascii_digit()))
+            .then(|| parts[1].parse::<u16>().ok().filter(|&p| p > 0))
+            .flatten();
+        let p3_port = (parts.len() == 4 && parts[3].chars().all(|c| c.is_ascii_digit()))
+            .then(|| parts[3].parse::<u16>().ok().filter(|&p| p > 0))
+            .flatten();
+        if let (Some(parsed_port), true) = (
+            p1_port,
+            p3_port.is_none() || (looks_like_host(parts[0]) && !looks_like_host(parts[2])),
+        ) {
             // host:port:username:password
             host = parts[0].to_string();
-            port = parts[1].parse::<u16>().map_err(|_| anyhow!("Cổng không hợp lệ"))?;
+            port = parsed_port;
             username = parts[2].to_string();
             password = parts[3].to_string();
-        } else if parts.len() == 4 && parts[3].chars().all(|c| c.is_ascii_digit()) {
+        } else if let Some(parsed_port) = p3_port {
             // username:password:host:port
             username = parts[0].to_string();
             password = parts[1].to_string();
             host = parts[2].to_string();
-            port = parts[3].parse::<u16>().map_err(|_| anyhow!("Cổng không hợp lệ"))?;
+            port = parsed_port;
         } else if parts.len() == 2 && parts[1].chars().all(|c| c.is_ascii_digit()) {
             // host:port
             host = parts[0].to_string();
@@ -313,6 +333,13 @@ pub fn country_to_locale(country: &str) -> String {
 pub struct BrowserProxy {
     pub prefs: Value,
     pub bridge: Option<ProxyBridge>,
+}
+
+pub struct CamouwolfProxy {
+    pub proxy_server: String,
+    pub socks5_credentials: Option<(String, String, String)>,
+    pub bridge: Option<ProxyBridge>,
+    pub disable_non_proxied_udp: bool,
 }
 
 pub struct Network {
@@ -502,10 +529,12 @@ impl Network {
                 }
                 let resolved = self.resolve_proxy(&Value::Object(obj.clone()))?;
                 if obj.get("id").and_then(Value::as_str).unwrap_or("").is_empty() && dedupe_keyless {
+                    let pass_hash = hex::encode(Sha256::digest(string(&resolved, "password").as_bytes()));
                     let id_val = Self::deterministic_proxy_id(&format!(
-                        "srv:{}:{}",
+                        "srv:{}:{}:{}",
                         string(&resolved, "server"),
-                        string(&resolved, "username")
+                        string(&resolved, "username"),
+                        pass_hash
                     ));
                     obj.insert("id".into(), json!(id_val));
                 }
@@ -521,10 +550,12 @@ impl Network {
                 match parse_proxy_line(stripped) {
                     Ok(mut item) => {
                         if dedupe_keyless {
+                            let pass_hash = hex::encode(Sha256::digest(string(&item, "password").as_bytes()));
                             let id_val = Self::deterministic_proxy_id(&format!(
-                                "srv:{}:{}",
+                                "srv:{}:{}:{}",
                                 string(&item, "server"),
-                                string(&item, "username")
+                                string(&item, "username"),
+                                pass_hash
                             ));
                             item["id"] = json!(id_val);
                         }
@@ -570,9 +601,10 @@ impl Network {
             }
             if let Some(profs) = profiles {
                 // Same rule as proxy.save: never change a proxy a running browser is using.
-                let in_use = all_profiles.iter().any(|p| {
-                    string(p, "proxy_id") == string(&resolved, "id") && profs.closed(string(p, "id")).is_err()
-                });
+                let in_use = !resolved_id.is_empty()
+                    && all_profiles.iter().any(|p| {
+                        string(p, "proxy_id") == resolved_id && profs.closed(string(p, "id")).is_err()
+                    });
                 if in_use {
                     warnings.push(format!("Bỏ qua proxy '{}' vì đang được hồ sơ đang chạy sử dụng", string(&resolved, "name")));
                     continue;
@@ -610,7 +642,12 @@ impl Network {
             None => return Ok(()),
         };
 
-        // Clean default proxy in settings if configured
+        let assigned_ids = self.store.list("profiles")?.iter()
+            .filter(|profile| string(profile, "proxy_id") == id)
+            .map(|profile| string(profile, "id").to_owned()).collect::<Vec<_>>();
+        profiles.set_many(&assigned_ids, "proxy_id", json!(""))?;
+
+        // Clean default proxy in settings only after profiles are cleanly unbound
         let mut settings = self.store.settings()?;
         if string(&settings, "default_proxy_id") == id {
             if let Some(map) = settings.as_object_mut() {
@@ -618,11 +655,6 @@ impl Network {
             }
             self.store.save_settings(settings)?;
         }
-
-        let assigned_ids = self.store.list("profiles")?.iter()
-            .filter(|profile| string(profile, "proxy_id") == id)
-            .map(|profile| string(profile, "id").to_owned()).collect::<Vec<_>>();
-        profiles.set_many(&assigned_ids, "proxy_id", json!(""))?;
 
         self.store.delete("proxies", id)?;
         self.store.log("INFO", &format!("Deleted proxy {} ({})", id, string(&proxy, "name")), "")?;
@@ -902,6 +934,82 @@ impl Network {
             });
 
             Ok(BrowserProxy { prefs, bridge: None })
+        }
+    }
+
+    pub fn browser_proxy_for_camouwolf(&self, proxy: &Value) -> Result<CamouwolfProxy> {
+        let resolved = self.resolve_proxy(proxy)?;
+        if resolved.get("enabled").and_then(Value::as_bool) == Some(false) {
+            bail!("Proxy '{}' is disabled", string(&resolved, "name"));
+        }
+
+        let server_str = string(&resolved, "server").trim();
+        if server_str.is_empty() {
+            bail!("Proxy server cannot be empty");
+        }
+
+        let parsed =
+            url::Url::parse(server_str).map_err(|e| anyhow!("Invalid proxy server URL: {}", e))?;
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let host = parsed.host_str().ok_or_else(|| anyhow!("Proxy host missing"))?;
+        let port = parsed
+            .port_or_known_default()
+            .ok_or_else(|| anyhow!("Proxy port missing"))?;
+
+        let username = string(&resolved, "username").to_string();
+        let password = if username.is_empty() {
+            String::new()
+        } else {
+            string(&resolved, "password").to_string()
+        };
+        let has_auth = !username.is_empty() || !password.is_empty();
+        let canonical_host_port = format_host_port(host, port);
+
+        let is_socks = scheme == "socks5" || scheme == "socks5h";
+        let is_https = scheme == "https";
+
+        if is_socks {
+            // Camouwolf handles SOCKS5 auth via proxy:socks5Credentials and relays UDP for WebRTC
+            let socks5_credentials = if has_auth {
+                Some((canonical_host_port.clone(), username, password))
+            } else {
+                None
+            };
+            Ok(CamouwolfProxy {
+                proxy_server: format!("socks5://{canonical_host_port}"),
+                socks5_credentials,
+                bridge: None,
+                disable_non_proxied_udp: false,
+            })
+        } else if has_auth || is_https {
+            let bridge_config = BridgeConfig {
+                upstream_protocol: if is_https {
+                    UpstreamProtocol::Https
+                } else {
+                    UpstreamProtocol::Http
+                },
+                upstream_host: host.to_string(),
+                upstream_port: port,
+                username: if username.is_empty() { None } else { Some(username) },
+                password: if password.is_empty() { None } else { Some(password) },
+                #[cfg(test)]
+                root_store: None,
+            };
+            let bridge = ProxyBridge::start(bridge_config)?;
+            let local_port = bridge.port();
+            Ok(CamouwolfProxy {
+                proxy_server: format!("http://127.0.0.1:{local_port}"),
+                socks5_credentials: None,
+                bridge: Some(bridge),
+                disable_non_proxied_udp: true,
+            })
+        } else {
+            Ok(CamouwolfProxy {
+                proxy_server: format!("http://{canonical_host_port}"),
+                socks5_credentials: None,
+                bridge: None,
+                disable_non_proxied_udp: true,
+            })
         }
     }
 }
@@ -1549,5 +1657,57 @@ mod tests {
         assert_eq!(imported3.len(), 2);
         assert_eq!(warnings3.len(), 1);
         assert_eq!(backend.store.list("proxies").unwrap().len(), 4);
+    }
+
+    #[test]
+    fn test_browser_proxy_for_camouwolf_modes() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(root.path()).unwrap());
+        let network = Network::new(store);
+
+        let socks = json!({
+            "name": "S5",
+            "server": "socks5://127.0.0.1:1080",
+            "username": "alice",
+            "password": "secret",
+            "enabled": true
+        });
+        let cw_socks = network.browser_proxy_for_camouwolf(&socks).unwrap();
+        assert_eq!(cw_socks.proxy_server, "socks5://127.0.0.1:1080");
+        assert_eq!(
+            cw_socks.socks5_credentials,
+            Some(("127.0.0.1:1080".to_owned(), "alice".to_owned(), "secret".to_owned()))
+        );
+        assert!(cw_socks.bridge.is_none());
+
+        let http_auth = json!({
+            "name": "HTTPAuth",
+            "server": "http://127.0.0.1:8080",
+            "username": "bob",
+            "password": "pw",
+            "enabled": true
+        });
+        let cw_http = network.browser_proxy_for_camouwolf(&http_auth).unwrap();
+        assert!(cw_http.proxy_server.starts_with("http://127.0.0.1:"));
+        assert!(cw_http.socks5_credentials.is_none());
+        assert!(cw_http.bridge.is_some());
+        assert!(cw_http.disable_non_proxied_udp);
+    }
+
+    #[test]
+    fn test_keyless_import_preserves_distinct_passwords() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(root.path()).unwrap());
+        let network = Network::new(store);
+
+        let (rows, _) = network
+            .import_content(
+                "http://user1:passA@10.0.0.1:8080\nhttp://user1:passB@10.0.0.1:8080\nhttp://user1:passA@10.0.0.1:8080\n",
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_ne!(rows[0]["password"], rows[1]["password"]);
     }
 }

@@ -59,7 +59,7 @@ impl Backend {
             if let Some(status) = statuses.get(&id).and_then(Value::as_object) { map.extend(status.clone()); }
             else { map.insert("state".into(),json!("stopped")); }
         }
-        Ok(json!({"profiles":profiles,"proxies":proxies.iter().map(summary).collect::<Vec<_>>(),"versions":self.versions.installed()?,"settings":self.store.settings()?,"fingerprint_data":self.fingerprints.info()?,"root":self.store.root,"backup":self.backups.state()?,"installation":self.versions.status(),"app_update":self.versions.app_update_status()}))
+        Ok(json!({"profiles":profiles,"proxies":proxies.iter().map(summary).collect::<Vec<_>>(),"versions":self.versions.installed()?,"settings":self.store.settings()?,"fingerprint_data":self.fingerprints.info()?,"root":crate::engine::clean_display_path(&self.store.root),"backup":self.backups.state()?,"installation":self.versions.status(),"app_update":self.versions.app_update_status()}))
     }
     pub fn shutdown(&self) -> Result<()> {
         {
@@ -85,7 +85,7 @@ impl Backend {
     }
     pub fn request(&self, method: &str, params: Value, app: Option<&AppHandle>) -> Result<Value> {
         if !params.is_object() || method.len() > 80 || serde_json::to_vec(&params)?.len() > 4 * 1024 * 1024 { bail!("Yêu cầu không hợp lệ hoặc vượt 4 MiB"); }
-        for key in ["id","proxy_id","name","path","password","text","group","destination","action","language"] {
+        for key in ["id","proxy_id","name","path","password","text","group","destination","action","language","engine","browser_version"] {
             if params.get(key).is_some_and(|v| !v.is_string()) { bail!("'{key}' phải là chuỗi"); }
         }
         for key in ["full","headless"] {
@@ -130,7 +130,7 @@ impl Backend {
                     let result = if method == "profile.launch" { self.runtime.launch(&id,params["headless"].as_bool().unwrap_or(false)).map(|_| ()) } else { self.runtime.stop(&id) };
                     match result {
                         Ok(()) => succeeded.push(id),
-                        Err(error) => errors.push(json!({"id":id,"message":crate::store::redact(&format!("{error:#}"))})),
+                        Err(error) => errors.push(json!({"id":id,"message":self.store.redact_text(&format!("{error:#}"))})),
                     }
                 }
                 Ok(json!({"succeeded":succeeded,"errors":errors}))
@@ -175,12 +175,16 @@ impl Backend {
                 self.network.delete(id()?, &self.profiles)?; Ok(Value::Null)
             },
             "proxy.delete_many" => {
+                let _lock = self.store.operation.lock();
                 let mut deleted = 0usize;
                 let mut errors = Vec::new();
                 for proxy_id in ids()? {
-                    match self.network.delete(&proxy_id, &self.profiles) {
+                    match self
+                        .check_proxy_closed(&proxy_id)
+                        .and_then(|()| self.network.delete(&proxy_id, &self.profiles))
+                    {
                         Ok(()) => deleted += 1,
-                        Err(error) => errors.push(json!({"id": proxy_id, "message": crate::store::redact(&format!("{error:#}"))})),
+                        Err(error) => errors.push(json!({"id": proxy_id, "message": self.store.redact_text(&format!("{error:#}"))})),
                     }
                 }
                 Ok(json!({"deleted": deleted, "errors": errors}))
@@ -193,20 +197,20 @@ impl Backend {
             "backup.list" => self.backups.list().map(|rows| json!(rows)),
             "backup.create" => {
                 let dest = string(&params,"destination");
-                self.backups.create(&ids()?,if dest.is_empty() { None } else { Some(Path::new(dest)) },string(&params,"password")).map(|p| json!(p))
+                self.backups.create(&ids()?,if dest.is_empty() { None } else { Some(Path::new(dest)) },string(&params,"password")).map(|p| json!(crate::engine::clean_display_path(&p)))
             },
             "backup.inspect" => self.backups.inspect(Path::new(require_str(&params,"path")?),string(&params,"password")),
             "backup.restore" => self.backups.restore(Path::new(require_str(&params,"path")?),string(&params,"password")).map(|p| json!(p)),
             "backup.delete" => { self.backups.delete(Path::new(require_str(&params,"path")?))?; Ok(Value::Null) },
             "backup.set_password" => self.backups.set_password(string(&params,"password")),
             "settings.save" => self.store.save_settings(data()?),
-            "versions.available" => self.versions.available().map(|p| json!(p)),
+            "versions.available" => self.versions.available_for(params.get("engine").and_then(Value::as_str)).map(|p| json!(p)),
             "versions.installed" => self.versions.installed().map(|p| json!(p)),
             "versions.install" => self.versions.install(id()?).map(|p| p.unwrap_or(Value::Null)),
             "versions.delete" => { self.versions.delete(id()?)?; Ok(Value::Null) },
             "versions.control" => self.versions.control(id()?,require_str(&params,"action")?),
             "versions.check_updates" => {
-                let result = self.versions.check_updates()?;
+                let result = self.versions.check_updates_for(params.get("engine").and_then(Value::as_str))?;
                 self.store.save_settings(json!({"last_update_check_at":crate::store::utcnow()}))?;
                 Ok(result)
             },
@@ -241,42 +245,48 @@ impl Backend {
         std::thread::spawn(move || {
             let mut last_tick = Instant::now() - Duration::from_secs(60);
             let scheduled = Arc::new(AtomicBool::new(false));
-            let app_checked = Arc::new(AtomicBool::new(false));
+            let last_app_update_attempt: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
             let mut last_proxy_cfg: Option<(std::time::SystemTime, u64)> = None;
             loop {
                 std::thread::sleep(Duration::from_secs(2));
                 let Some(backend) = weak.upgrade() else { break; };
                 if backend.stopped.load(Ordering::Acquire) { break; }
                 let cfg_path = backend.store.root.join("proxy.config");
-                if let Ok(meta) = std::fs::metadata(&cfg_path) {
-                    if meta.is_file() && meta.len() > 0 {
-                        if let Ok(mtime) = meta.modified() {
-                            let stamp = (mtime, meta.len());
-                            // try_lock: launch/backup hold `operation` for a long time; never stall the status loop behind them.
-                            if last_proxy_cfg != Some(stamp) {
-                                if let (Some(_held), Ok(_op)) = (backend.store.operation.try_lock(), backend.begin(true)) {
-                                    use sha2::{Digest, Sha256};
-                                    // Persisted hash: restarting the app must not re-apply an unchanged file over manual edits.
-                                    let hash = std::fs::read(&cfg_path).ok().filter(|raw| raw.len() <= 4 * 1024 * 1024).map(|raw| hex::encode(Sha256::digest(&raw)));
-                                    let seen = backend.store.settings().map(|s| string(&s, "proxy_config_sha256").to_owned()).unwrap_or_default();
-                                    if hash.as_deref().is_some_and(|h| h == seen) {
-                                        last_proxy_cfg = Some(stamp);
-                                    } else {
-                                        // Every outcome marks this version handled: rewriting the file is the retry path, never a 2s loop.
-                                        last_proxy_cfg = Some(stamp);
-                                        match backend.network.import_file(&cfg_path, &backend.profiles) {
-                                            Ok((_, warnings)) => {
-                                                if let Some(h) = hash { let _ = backend.store.save_settings(json!({"proxy_config_sha256": h})); }
-                                                let _ = app.emit("app:changed", json!({"resource": "proxies"}));
-                                                let _ = app.emit("app:changed", json!({"resource": "profiles"}));
-                                                if !warnings.is_empty() {
-                                                    let _ = app.emit("app:notice", json!({"level": "warning", "message": format!("proxy.config: {}", warnings.join("; "))}));
+                if crate::files::reject_link(&cfg_path).is_ok() {
+                    if let Ok(meta) = std::fs::metadata(&cfg_path) {
+                        if meta.is_file() && meta.len() > 0 && meta.len() <= 4 * 1024 * 1024 {
+                            if let Ok(mtime) = meta.modified() {
+                                let stamp = (mtime, meta.len());
+                                // try_lock: launch/backup hold `operation` for a long time; never stall the status loop behind them.
+                                if last_proxy_cfg != Some(stamp) {
+                                    if let (Some(_held), Ok(_op)) = (backend.store.operation.try_lock(), backend.begin(true)) {
+                                        use sha2::{Digest, Sha256};
+                                        // Persisted hash: restarting the app must not re-apply an unchanged file over manual edits.
+                                        let hash = crate::files::reject_link(&cfg_path)
+                                            .ok()
+                                            .and_then(|()| std::fs::read(&cfg_path).ok())
+                                            .filter(|raw| raw.len() <= 4 * 1024 * 1024)
+                                            .map(|raw| hex::encode(Sha256::digest(&raw)));
+                                        let seen = backend.store.settings().map(|s| string(&s, "proxy_config_sha256").to_owned()).unwrap_or_default();
+                                        if hash.as_deref().is_some_and(|h| h == seen) {
+                                            last_proxy_cfg = Some(stamp);
+                                        } else {
+                                            // Every outcome marks this version handled: rewriting the file is the retry path, never a 2s loop.
+                                            last_proxy_cfg = Some(stamp);
+                                            match backend.network.import_file(&cfg_path, &backend.profiles) {
+                                                Ok((_, warnings)) => {
+                                                    if let Some(h) = hash { let _ = backend.store.save_settings(json!({"proxy_config_sha256": h})); }
+                                                    let _ = app.emit("app:changed", json!({"resource": "proxies"}));
+                                                    let _ = app.emit("app:changed", json!({"resource": "profiles"}));
+                                                    if !warnings.is_empty() {
+                                                        let _ = app.emit("app:notice", json!({"level": "warning", "message": format!("proxy.config: {}", warnings.join("; "))}));
+                                                    }
                                                 }
-                                            }
-                                            Err(err) => {
-                                                let msg = backend.store.redact_text(&format!("Không nhập được proxy.config: {err:#}"));
-                                                let _ = backend.store.log("WARNING", &msg, "");
-                                                let _ = app.emit("app:notice", json!({"level": "warning", "message": msg}));
+                                                Err(err) => {
+                                                    let msg = backend.store.redact_text(&format!("Không nhập được proxy.config: {err:#}"));
+                                                    let _ = backend.store.log("WARNING", &msg, "");
+                                                    let _ = app.emit("app:notice", json!({"level": "warning", "message": msg}));
+                                                }
                                             }
                                         }
                                     }
@@ -295,46 +305,63 @@ impl Backend {
                 let worker = backend.clone();
                 let app = app.clone();
                 let scheduled = scheduled.clone();
-                let app_checked = app_checked.clone();
+                let last_app_update_attempt = last_app_update_attempt.clone();
                 std::thread::spawn(move || {
                     (|| {
-                    let Ok(_operation) = worker.begin(true) else { return; };
-                    match worker.backups.tick() {
-                        Ok(true) => { let _ = app.emit("app:changed",json!({"resource":"backups"})); },
-                        Ok(false) => {},
-                        Err(error) => { let _ = worker.store.log("ERROR",&error.to_string(),""); }
+                    {
+                        let Ok(_operation) = worker.begin(true) else { return; };
+                        match worker.backups.tick() {
+                            Ok(true) => { let _ = app.emit("app:changed",json!({"resource":"backups"})); },
+                            Ok(false) => {},
+                            Err(error) => { let _ = worker.store.log("ERROR",&error.to_string(),""); }
+                        }
                     }
                     let settings = match worker.store.settings() { Ok(v) => v, Err(_) => return };
                     let hours = settings["update_check_hours"].as_u64().unwrap_or(24);
                     let due = chrono::DateTime::parse_from_rfc3339(string(&settings,"last_update_check_at")).map(|last| (chrono::Utc::now() - last.with_timezone(&chrono::Utc)).num_seconds() >= hours.saturating_mul(3600).min(i64::MAX as u64) as i64).unwrap_or(true);
-                    if settings["auto_update_app"].as_bool().unwrap_or(false) && !worker.versions.is_active() && worker.versions.app_update_status()["state"] != "ready" && !app_checked.swap(true, Ordering::AcqRel) {
-                        if let Ok(upd) = worker.versions.update_app() {
-                            if string(&upd, "state") == "ready" {
-                                let ver = string(&upd, "latest_version");
-                                let msg = if worker.english.load(Ordering::Relaxed) {
-                                    format!("CamouManager {ver} has been downloaded and installed. Close and reopen the app to finish updating.")
-                                } else {
-                                    format!("Đã tự động tải và cài đặt CamouManager {ver}. Tắt và mở lại ứng dụng để hoàn tất cập nhật.")
-                                };
-                                let _ = app.emit("app:notice", json!({"level": "info", "message": msg}));
+                    let app_update_due = {
+                        let guard = last_app_update_attempt.lock();
+                        guard.is_none_or(|t| t.elapsed().as_secs() >= hours.max(1).saturating_mul(3600))
+                    };
+                    if settings["auto_update_app"].as_bool().unwrap_or(false) && !worker.versions.is_active() && worker.versions.app_update_status()["state"] != "ready" && app_update_due {
+                        *last_app_update_attempt.lock() = Some(Instant::now());
+                        if let Ok(_operation) = worker.begin(true) {
+                            if let Ok(upd) = worker.versions.update_app() {
+                                if string(&upd, "state") == "ready" {
+                                    let ver = string(&upd, "latest_version");
+                                    let msg = if worker.english.load(Ordering::Relaxed) {
+                                        format!("CamouManager {ver} has been downloaded and installed. Close and reopen the app to finish updating.")
+                                    } else {
+                                        format!("Đã tự động tải và cài đặt CamouManager {ver}. Tắt và mở lại ứng dụng để hoàn tất cập nhật.")
+                                    };
+                                    let _ = app.emit("app:notice", json!({"level": "info", "message": msg}));
+                                }
                             }
                         }
                     }
                     if due && hours > 0 && settings["auto_check_updates"].as_bool().unwrap_or(false) && !worker.versions.is_active() {
-                        match worker.versions.check_updates() {
+                        let check_res = {
+                            let Ok(_operation) = worker.begin(false) else { return; };
+                            worker.versions.check_updates()
+                        };
+                        match check_res {
                             Ok(result) => {
                                 if !string(&result,"error").is_empty() {
                                     let _ = app.emit("app:notice",json!({"level":"warning","message":worker.store.redact_text(string(&result,"error"))}));
                                 } else if result["has_update"].as_bool().unwrap_or(false) {
-                                    let name = string(&result["latest_version"],"name");
+                                    let latest = &result["latest_version"];
+                                    let name = string(latest,"name");
+                                    let eng_name = crate::engine::engine_title(crate::engine::engine_of(latest));
                                     let message = if worker.english.load(Ordering::Relaxed) {
-                                        format!("New Camoufox version available: {name}. Open Settings to download and install.")
+                                        format!("New {eng_name} version available: {name}. Open Settings to download and install.")
                                     } else {
-                                        format!("Có phiên bản Camoufox mới: {name}. Mở Cài đặt để tải và cài đặt.")
+                                        format!("Có phiên bản {eng_name} mới: {name}. Mở Cài đặt để tải và cài đặt.")
                                     };
                                     let _ = app.emit("app:notice",json!({"level":"info","message":message}));
                                 }
-                                let _ = worker.store.save_settings(json!({"last_update_check_at":crate::store::utcnow()}));
+                                if let Ok(_operation) = worker.begin(true) {
+                                    let _ = worker.store.save_settings(json!({"last_update_check_at":crate::store::utcnow()}));
+                                }
                                 let _ = app.emit("app:changed",json!({"resource":"versions"}));
                             },
                             Err(error) => {

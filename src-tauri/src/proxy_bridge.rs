@@ -192,7 +192,7 @@ impl ProxyBridge {
                     Self::pipe_bidirectional(client, remote_stream, shutdown);
                 }
                 UpstreamProtocol::Http => {
-                    let mut remote_stream = match Self::http_connect(
+                    let (mut remote_stream, leftover) = match Self::http_connect(
                         &config.upstream_host,
                         config.upstream_port,
                         config.username.as_deref(),
@@ -215,13 +215,16 @@ impl ProxyBridge {
                     }
 
                     client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
+                    if !leftover.is_empty() {
+                        client.write_all(&leftover)?;
+                    }
                     if !initial_body.is_empty() {
                         remote_stream.write_all(&initial_body)?;
                     }
                     Self::pipe_bidirectional(client, remote_stream, shutdown);
                 }
                 UpstreamProtocol::Https => {
-                    let mut tls_stream = match Self::https_connect(
+                    let (mut tls_stream, leftover) = match Self::https_connect(
                         &config.upstream_host,
                         config.upstream_port,
                         config.username.as_deref(),
@@ -251,6 +254,9 @@ impl ProxyBridge {
                     }
 
                     client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
+                    if !leftover.is_empty() {
+                        client.write_all(&leftover)?;
+                    }
                     Self::pipe_bidirectional_tls(client, conn, remote_tcp, shutdown);
                 }
             }
@@ -306,11 +312,11 @@ impl ProxyBridge {
                         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
                         bail!("Failed to resolve upstream HTTP proxy host");
                     }
-                    let mut remote_stream = match TcpStream::connect_timeout(&addrs[0], timeout) {
+                    let mut remote_stream = match Self::connect_first_reachable(&addrs, timeout) {
                         Ok(s) => s,
                         Err(e) => {
                             let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
-                            return Err(e.into());
+                            return Err(e);
                         }
                     };
                     remote_stream.set_read_timeout(Some(timeout))?;
@@ -445,6 +451,19 @@ impl ProxyBridge {
         bail!("Could not resolve target host from HTTP request")
     }
 
+    fn connect_first_reachable(addrs: &[SocketAddr], timeout: Duration) -> Result<TcpStream> {
+        let mut last_error = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(addr, timeout) {
+                Ok(stream) => return Ok(stream),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error
+            .map(anyhow::Error::from)
+            .unwrap_or_else(|| anyhow!("No resolved socket addresses available")))
+    }
+
     fn socks5_connect(
         upstream_host: &str,
         upstream_port: u16,
@@ -459,7 +478,7 @@ impl ProxyBridge {
         if addrs.is_empty() {
             bail!("Failed to resolve upstream SOCKS5 host: {}", upstream_host);
         }
-        let mut stream = TcpStream::connect_timeout(&addrs[0], timeout)?;
+        let mut stream = Self::connect_first_reachable(&addrs, timeout)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
 
@@ -567,13 +586,13 @@ impl ProxyBridge {
         target_host: &str,
         target_port: u16,
         timeout: Duration,
-    ) -> Result<TcpStream> {
+    ) -> Result<(TcpStream, Vec<u8>)> {
         let addrs: Vec<SocketAddr> =
             ToSocketAddrs::to_socket_addrs(&(upstream_host, upstream_port))?.collect();
         if addrs.is_empty() {
             bail!("Failed to resolve upstream HTTP proxy host: {}", upstream_host);
         }
-        let mut stream = TcpStream::connect_timeout(&addrs[0], timeout)?;
+        let mut stream = Self::connect_first_reachable(&addrs, timeout)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
 
@@ -590,7 +609,7 @@ impl ProxyBridge {
         req.push_str("\r\n");
         stream.write_all(req.as_bytes())?;
 
-        let (head, _) = Self::read_http_head(&mut stream)?;
+        let (head, leftover) = Self::read_http_head(&mut stream)?;
         let head_str = String::from_utf8_lossy(&head);
         let first_line = head_str.lines().next().unwrap_or("").trim();
         let parts: Vec<&str> = first_line.split_whitespace().collect();
@@ -602,7 +621,7 @@ impl ProxyBridge {
             bail!("Upstream HTTP proxy rejected CONNECT: {}", first_line);
         }
 
-        Ok(stream)
+        Ok((stream, leftover))
     }
 
     fn prepare_plain_http_head(
@@ -614,8 +633,34 @@ impl ProxyBridge {
         let head_str = String::from_utf8_lossy(raw_head);
         let mut lines = head_str.lines();
         let request_line = lines.next().unwrap_or("").trim_end();
+        let rewritten_line = if protocol == UpstreamProtocol::Socks5 {
+            let req_parts: Vec<&str> = request_line.split_whitespace().collect();
+            if req_parts.len() == 3 {
+                let target_lower = req_parts[1].to_ascii_lowercase();
+                if target_lower.starts_with("http://") || target_lower.starts_with("https://") {
+                    if let Ok(parsed) = url::Url::parse(req_parts[1]) {
+                        let path = if parsed.path().is_empty() { "/" } else { parsed.path() };
+                        let origin_form = if let Some(q) = parsed.query() {
+                            format!("{path}?{q}")
+                        } else {
+                            path.to_owned()
+                        };
+                        format!("{} {} {}", req_parts[0], origin_form, req_parts[2])
+                    } else {
+                        request_line.to_owned()
+                    }
+                } else {
+                    request_line.to_owned()
+                }
+            } else {
+                request_line.to_owned()
+            }
+        } else {
+            request_line.to_owned()
+        };
+
         let mut out = String::with_capacity(raw_head.len() + 128);
-        out.push_str(request_line);
+        out.push_str(&rewritten_line);
         out.push_str("\r\n");
 
         for line in lines {
@@ -638,7 +683,9 @@ impl ProxyBridge {
         }
 
         out.push_str("Connection: close\r\n");
-        out.push_str("Proxy-Connection: close\r\n");
+        if protocol != UpstreamProtocol::Socks5 {
+            out.push_str("Proxy-Connection: close\r\n");
+        }
 
         if protocol != UpstreamProtocol::Socks5 && (username.is_some() || password.is_some()) {
             let cred = format!("{}:{}", username.unwrap_or(""), password.unwrap_or(""));
@@ -750,11 +797,7 @@ impl ProxyBridge {
         if addrs.is_empty() {
             bail!("Failed to resolve upstream HTTPS proxy host: {}", upstream_host);
         }
-        let mut last_error = None;
-        let tcp_stream = addrs.iter().find_map(|addr| match TcpStream::connect_timeout(addr, timeout) {
-            Ok(stream) => Some(stream),
-            Err(error) => { last_error = Some(error); None }
-        }).ok_or_else(|| anyhow!("Failed to connect to upstream HTTPS proxy: {}", last_error.unwrap()))?;
+        let tcp_stream = Self::connect_first_reachable(&addrs, timeout)?;
         tcp_stream.set_read_timeout(Some(timeout))?;
         tcp_stream.set_write_timeout(Some(timeout))?;
 
@@ -778,7 +821,7 @@ impl ProxyBridge {
         target_port: u16,
         timeout: Duration,
         root_store: Option<Arc<rustls::RootCertStore>>,
-    ) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
+    ) -> Result<(rustls::StreamOwned<rustls::ClientConnection, TcpStream>, Vec<u8>)> {
         let mut tls_stream = Self::https_tls_connect(upstream_host, upstream_port, timeout, root_store)?;
 
         let target_authority = crate::network::format_host_port(target_host, target_port);
@@ -796,7 +839,7 @@ impl ProxyBridge {
         tls_stream.write_all(req.as_bytes())?;
         tls_stream.flush()?;
 
-        let (head, _) = Self::read_http_head(&mut tls_stream)?;
+        let (head, leftover) = Self::read_http_head(&mut tls_stream)?;
         let head_str = String::from_utf8_lossy(&head);
         let first_line = head_str.lines().next().unwrap_or("").trim();
         let parts: Vec<&str> = first_line.split_whitespace().collect();
@@ -808,7 +851,7 @@ impl ProxyBridge {
             bail!("Upstream HTTPS proxy rejected CONNECT: {}", first_line);
         }
 
-        Ok(tls_stream)
+        Ok((tls_stream, leftover))
     }
 
     fn drain_plaintext_to_client(
@@ -878,12 +921,11 @@ impl ProxyBridge {
                             } else {
                                 while guard.wants_write() {
                                     match guard.write_tls(&mut remote_tcp_w1) {
-                                        Ok(0) => break,
-                                        Ok(_) => {}
-                                        Err(_) => {
+                                        Ok(0) | Err(_) => {
                                             write_err = true;
                                             break;
                                         }
+                                        Ok(_) => {}
                                     }
                                 }
                                 if remote_tcp_w1.flush().is_err() {
@@ -1844,12 +1886,14 @@ mod tests {
         let echo_port = echo_listener.local_addr().unwrap().port();
         let echo_handle = std::thread::spawn(move || {
             let (mut stream, _) = echo_listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let (head, _) = ProxyBridge::read_http_head(&mut stream).unwrap();
             let head_str = String::from_utf8_lossy(&head);
-            // Verify origin server does not receive proxy authorization and gets Connection: close
+            // Verify origin server receives origin-form request without proxy headers
+            assert!(head_str.starts_with("GET /test HTTP/1.1\r\n"));
             assert!(!head_str.to_ascii_lowercase().contains("proxy-authorization"));
+            assert!(!head_str.to_ascii_lowercase().contains("proxy-connection"));
             assert!(head_str.contains("Connection: close"));
-            assert!(head_str.contains("Proxy-Connection: close"));
             assert!(!head_str.to_ascii_lowercase().contains("keep-alive"));
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
         });
@@ -1859,6 +1903,7 @@ mod tests {
         let socks_port = socks_listener.local_addr().unwrap().port();
         let socks_handle = std::thread::spawn(move || {
             let (mut stream, _) = socks_listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let mut greet = [0u8; 3];
             stream.read_exact(&mut greet).unwrap();
             stream.write_all(&[0x05, 0x00]).unwrap(); // No auth
@@ -1872,6 +1917,7 @@ mod tests {
 
             // Connect to echo server and relay
             let mut target = TcpStream::connect(("127.0.0.1", echo_port)).unwrap();
+            target.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let mut stream_c = stream.try_clone().unwrap();
             let mut target_c = target.try_clone().unwrap();
 
@@ -1899,6 +1945,7 @@ mod tests {
         .unwrap();
 
         let mut client = TcpStream::connect(("127.0.0.1", bridge.port())).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let req = format!(
             "GET http://127.0.0.1:{}/test HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: Basic leaked_secret\r\nCoNnEcTiOn: KeEp-AlIvE\r\n\r\n",
             echo_port, echo_port
@@ -1911,8 +1958,8 @@ mod tests {
 
         drop(client);
         drop(bridge);
-        let _ = echo_handle.join();
-        let _ = socks_handle.join();
+        echo_handle.join().unwrap();
+        socks_handle.join().unwrap();
     }
 
     #[test]
@@ -2029,11 +2076,12 @@ mod tests {
         assert!(!s_http.to_ascii_lowercase().contains("keep-alive"));
         assert!(!s_http.contains("client_stale"));
 
-        // SOCKS5 upstream: must not include Proxy-Authorization
+        // SOCKS5 upstream: origin-form target, no Proxy-Authorization, no Proxy-Connection
         let out_socks = ProxyBridge::prepare_plain_http_head(input, UpstreamProtocol::Socks5, Some("usr"), Some("pwd"));
         let s_socks = String::from_utf8_lossy(&out_socks);
+        assert!(s_socks.starts_with("GET /api HTTP/1.1\r\n"));
         assert!(s_socks.contains("Connection: close\r\n"));
-        assert!(s_socks.contains("Proxy-Connection: close\r\n"));
+        assert!(!s_socks.to_ascii_lowercase().contains("proxy-connection"));
         assert!(!s_socks.to_ascii_lowercase().contains("proxy-authorization"));
         assert!(!s_socks.to_ascii_lowercase().contains("keep-alive"));
     }
@@ -2081,7 +2129,7 @@ mod tests {
 
             let (head, _) = ProxyBridge::read_http_head(&mut stream).unwrap();
             let head_str = String::from_utf8_lossy(&head);
-            assert!(head_str.starts_with("GET http://[::1]/ HTTP/1.1"));
+            assert!(head_str.starts_with("GET / HTTP/1.1\r\n"));
             assert!(head_str.contains("Host: [::1]"));
 
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
@@ -2098,6 +2146,7 @@ mod tests {
         .unwrap();
 
         let mut client = TcpStream::connect(("127.0.0.1", bridge.port())).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         client.write_all(b"GET http://[::1]/ HTTP/1.1\r\nHost: [::1]\r\n\r\n").unwrap();
 
         let (resp_head, resp_body) = ProxyBridge::read_http_head(&mut client).unwrap();
@@ -2106,7 +2155,7 @@ mod tests {
 
         drop(client);
         drop(bridge);
-        let _ = socks_handle.join();
+        socks_handle.join().unwrap();
     }
 
     #[test]
@@ -2198,5 +2247,21 @@ mod tests {
         drop(client);
         drop(bridge);
         socks_handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_socks5_plain_http_preserves_query_and_strips_proxy_headers() {
+        let raw = b"GET http://example.com/search?q=camouwolf&page=2 HTTP/1.1\r\nHost: example.com\r\nProxy-Connection: keep-alive\r\nProxy-Authorization: Basic secret\r\n\r\n";
+        let out = ProxyBridge::prepare_plain_http_head(
+            raw,
+            UpstreamProtocol::Socks5,
+            Some("u"),
+            Some("p"),
+        );
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.starts_with("GET /search?q=camouwolf&page=2 HTTP/1.1\r\n"));
+        assert!(!s.to_ascii_lowercase().contains("proxy-connection"));
+        assert!(!s.to_ascii_lowercase().contains("proxy-authorization"));
+        assert!(s.contains("Connection: close\r\n"));
     }
 }

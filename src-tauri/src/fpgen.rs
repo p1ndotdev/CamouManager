@@ -223,6 +223,7 @@ pub struct FpgenModel {
     data_buf: Vec<u8>,
     slices: Vec<Option<(u32, u32)>>,
     firefox_b85: String,
+    chrome_b85: String,
     os_b85: HashMap<&'static str, String>,
 }
 
@@ -238,6 +239,16 @@ static FIREFOX_GPUS_MAC: LazyLock<Vec<TraceEntry>> = LazyLock::new(|| {
 });
 static FIREFOX_GPUS_LIN: LazyLock<Vec<TraceEntry>> = LazyLock::new(|| {
     MODEL.trace_firefox("gpu", "lin", &[]).expect("Linux Firefox GPUs must trace")
+});
+
+static CHROME_GPUS_WIN: LazyLock<Vec<TraceEntry>> = LazyLock::new(|| {
+    MODEL.trace_browser("chrome", "gpu", "win", &[]).expect("Windows Chrome GPUs must trace")
+});
+static CHROME_GPUS_MAC: LazyLock<Vec<TraceEntry>> = LazyLock::new(|| {
+    MODEL.trace_browser("chrome", "gpu", "mac", &[]).expect("macOS Chrome GPUs must trace")
+});
+static CHROME_GPUS_LIN: LazyLock<Vec<TraceEntry>> = LazyLock::new(|| {
+    MODEL.trace_browser("chrome", "gpu", "lin", &[]).expect("Linux Chrome GPUs must trace")
 });
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -412,12 +423,16 @@ impl FpgenModel {
             data_buf,
             slices,
             firefox_b85: String::new(),
+            chrome_b85: String::new(),
             os_b85: HashMap::new(),
         };
 
         model.firefox_b85 = model
             .find_node_value_b85("browser", "\"firefox\"")
             .ok_or_else(|| anyhow!("Firefox missing from browser node"))?;
+        model.chrome_b85 = model
+            .find_node_value_b85("browser", "\"chrome\"")
+            .ok_or_else(|| anyhow!("Chrome missing from browser node"))?;
         for (short, target_json) in [
             ("win", "\"windows\""),
             ("mac", "\"macos\""),
@@ -665,6 +680,16 @@ impl FpgenModel {
         os_short: &str,
         pinned: &[(&str, &str)],
     ) -> Result<Vec<TraceEntry>> {
+        self.trace_browser("firefox", target, os_short, pinned)
+    }
+
+    pub fn trace_browser(
+        &self,
+        browser_name: &str,
+        target: &str,
+        os_short: &str,
+        pinned: &[(&str, &str)],
+    ) -> Result<Vec<TraceEntry>> {
         let &target_idx = self
             .nodes_by_lower
             .get(&target.to_ascii_lowercase())
@@ -672,13 +697,18 @@ impl FpgenModel {
 
         let browser_idx = self.nodes_by_lower["browser"];
         let os_idx = self.nodes_by_lower["os"];
+        let browser_b85 = if browser_name.eq_ignore_ascii_case("chrome") {
+            self.chrome_b85.as_str()
+        } else {
+            self.firefox_b85.as_str()
+        };
         let os_b85 = self
             .os_b85
             .get(os_short)
             .ok_or_else(|| anyhow!("Unsupported OS code: {os_short}"))?;
 
         let mut evidence: HashMap<usize, HashSet<&str>> = HashMap::new();
-        evidence.insert(browser_idx, HashSet::from([self.firefox_b85.as_str()]));
+        evidence.insert(browser_idx, HashSet::from([browser_b85]));
         evidence.insert(os_idx, HashSet::from([os_b85.as_str()]));
 
         for &(node_name, b85) in pinned {
@@ -824,7 +854,13 @@ pub fn generate_with_constraints(conditions: &Map<String, Value>, strict: bool) 
             }
         }
 
-        evidence.insert(node_idx, matched);
+        evidence
+            .entry(node_idx)
+            .and_modify(|existing| existing.retain(|v| matched.contains(v)))
+            .or_insert(matched);
+        if evidence.get(&node_idx).is_some_and(HashSet::is_empty) {
+            bail!("InvalidConstraints: conflicting constraints for {}", node.name);
+        }
     }
 
     if let Err(err) = model.validate_evidence(&evidence) {
@@ -933,6 +969,342 @@ pub fn generate_fingerprint(
     };
 
     let mut fp = sampled_to_output_dict(model, &sampled)?;
+    if let Some((outer_w, outer_h)) = window {
+        handle_window_size(&mut fp, outer_w, outer_h);
+    }
+    Ok(fp)
+}
+
+/// Return cached Chrome GPU trace entries for `os_short` (`win`, `mac`, `lin`).
+pub fn chrome_gpus(os_short: &str) -> Result<&'static [TraceEntry]> {
+    match os_short {
+        "win" | "windows" => Ok(CHROME_GPUS_WIN.as_slice()),
+        "mac" | "macos" => Ok(CHROME_GPUS_MAC.as_slice()),
+        "lin" | "linux" => Ok(CHROME_GPUS_LIN.as_slice()),
+        other => bail!("Unsupported OS for Chrome WebGL: {other}"),
+    }
+}
+
+/// Check if an ANGLE WebGL renderer string matches Chrome's expected backend for `os_short`.
+pub fn chrome_gpu_fits_os(renderer: &str, os_short: &str) -> bool {
+    if renderer.is_empty() {
+        return true;
+    }
+    let lower = renderer.to_ascii_lowercase();
+    match os_short {
+        "win" | "windows" => lower.contains("direct3d11") || lower.contains("d3d11"),
+        "mac" | "macos" => lower.contains("metal") || lower.contains("opengl 4.1"),
+        "lin" | "linux" => {
+            lower.contains("opengl") || lower.contains("mesa") || lower.contains("vulkan")
+        }
+        _ => true,
+    }
+}
+
+fn is_usable_chrome_gpu_value(val: &Value, os_short: &str) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    let vendor = obj.get("vendor").and_then(Value::as_str).unwrap_or("");
+    let renderer = obj.get("renderer").and_then(Value::as_str).unwrap_or("");
+    !vendor.is_empty()
+        && !renderer.is_empty()
+        && !is_software_renderer(renderer)
+        && chrome_gpu_fits_os(renderer, os_short)
+}
+
+fn chrome_webgl_limit(entry: &Value) -> Option<Value> {
+    let obj = entry.as_object()?;
+    let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+    if name.ends_with("_EXT") || name.ends_with("_WEBGL") || name.ends_with("_OES") {
+        return None;
+    }
+    let is_limit = name.starts_with("MAX_")
+        || name.starts_with("MIN_")
+        || name.starts_with("ALIASED_")
+        || matches!(name, "SUBPIXEL_BITS" | "UNIFORM_BUFFER_OFFSET_ALIGNMENT");
+    if !is_limit {
+        return None;
+    }
+    let ty = obj.get("type").and_then(Value::as_str).unwrap_or("");
+    let value = obj.get("value")?;
+    if ty == "Number" && value.is_number() {
+        return Some(value.clone());
+    }
+    if matches!(ty, "Float32Array" | "Int32Array") {
+        if let Some(arr) = value.as_array() {
+            if (2..=4).contains(&arr.len()) && arr.iter().all(Value::is_number) {
+                return Some(Value::Array(arr.clone()));
+            }
+        }
+    }
+    None
+}
+
+fn chrome_webgl_context_config(prefix: &str, webgl: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = Map::new();
+    if let Some(params) = webgl.get("params").and_then(Value::as_object) {
+        let mut p_map = Map::new();
+        for (pname, param_obj) in params {
+            if pname.chars().all(|c| c.is_ascii_digit()) {
+                if let Some(val) = chrome_webgl_limit(param_obj) {
+                    p_map.insert(pname.clone(), val);
+                }
+            }
+        }
+        if !p_map.is_empty() {
+            out.insert(format!("{prefix}:parameters"), Value::Object(p_map));
+        }
+    }
+    if let Some(formats) = webgl.get("shaderPrecisionFormats").and_then(Value::as_array) {
+        let mut f_map = Map::new();
+        for entry in formats {
+            let Some(st) = entry.get("shaderType").and_then(Value::as_i64) else {
+                continue;
+            };
+            let Some(pt) = entry.get("precisionType").and_then(Value::as_i64) else {
+                continue;
+            };
+            if let Some(spf) = entry.get("shaderPrecisionFormat").and_then(Value::as_object) {
+                if let (Some(rmin), Some(rmax), Some(prec)) = (
+                    spf.get("rangeMin").and_then(Value::as_i64),
+                    spf.get("rangeMax").and_then(Value::as_i64),
+                    spf.get("precision").and_then(Value::as_i64),
+                ) {
+                    f_map.insert(
+                        format!("{st},{pt}"),
+                        json!({"rangeMin": rmin, "rangeMax": rmax, "precision": prec}),
+                    );
+                }
+            }
+        }
+        if !f_map.is_empty() {
+            out.insert(format!("{prefix}:shaderPrecisionFormats"), Value::Object(f_map));
+        }
+    }
+    if let Some(exts) = webgl.get("supportedExtensions").and_then(Value::as_array) {
+        let clean: Vec<Value> = exts.iter().filter(|e| e.is_string()).cloned().collect();
+        if !clean.is_empty() {
+            out.insert(format!("{prefix}:supportedExtensions"), Value::Array(clean));
+        }
+    }
+    out
+}
+
+/// Draw a Chrome `navigator.deviceMemory` value from `fpgen` given `os_short` and core count.
+pub fn draw_chrome_device_memory(os_short: &str, cores: Option<i64>, seed: u64) -> Option<f64> {
+    let model = &*MODEL;
+    let mut rng = DetRng::new(seed);
+    let mut pinned: Vec<(&str, &str)> = Vec::new();
+    let cores_b85_owned;
+    if let Some(c) = cores {
+        if let Some(b85) = model.find_node_value_b85("navigator.hardwareConcurrency", &c.to_string()) {
+            cores_b85_owned = b85;
+            pinned.push(("navigator.hardwareConcurrency", cores_b85_owned.as_str()));
+        }
+    }
+    let candidates = model
+        .trace_browser("chrome", "navigator.deviceMemory", os_short, &pinned)
+        .or_else(|_| model.trace_browser("chrome", "navigator.deviceMemory", os_short, &[]))
+        .ok()?;
+    let valid: Vec<&TraceEntry> = candidates
+        .iter()
+        .filter(|e| e.value.as_f64().is_some_and(|v| v > 0.0 && v.is_finite()))
+        .collect();
+    rng.choose_weighted(&valid, |e| e.probability)
+        .and_then(|e| e.value.as_f64())
+}
+
+/// Generate a raw Chrome identity from `fpgen` for Camouwolf on `os`, optionally bounded by `screen`.
+pub fn generate_chrome_fingerprint(
+    os: &str,
+    screen: Option<ScreenBounds>,
+    window: Option<(i64, i64)>,
+) -> Result<Value> {
+    let os_short = normalize_os_short(os)?;
+    let model = &*MODEL;
+    let browser_idx = model.nodes_by_lower["browser"];
+    let os_idx = model.nodes_by_lower["os"];
+    let screen_idx = model.nodes_by_lower["screen"];
+    let gpu_idx = model.nodes_by_lower["gpu"];
+
+    let mut base_evidence: HashMap<usize, HashSet<&str>> = HashMap::new();
+    base_evidence.insert(browser_idx, HashSet::from([model.chrome_b85.as_str()]));
+    base_evidence.insert(os_idx, HashSet::from([model.os_b85[os_short].as_str()]));
+
+    let usable_gpus: HashSet<&str> = chrome_gpus(os_short)?
+        .iter()
+        .filter(|entry| is_usable_chrome_gpu_value(&entry.value, os_short))
+        .map(|entry| entry.b85.as_str())
+        .collect();
+    if !usable_gpus.is_empty() {
+        base_evidence.insert(gpu_idx, usable_gpus);
+    }
+
+    let constrained_evidence = if let Some(bounds) = screen.filter(|b| {
+        b.min_width.is_some()
+            || b.max_width.is_some()
+            || b.min_height.is_some()
+            || b.max_height.is_some()
+    }) {
+        let mut allowed_screens = HashSet::new();
+        for b85 in &model.nodes[screen_idx].possible_values {
+            if let Ok(val) = model.lookup_json(b85) {
+                let w = val.get("width").and_then(Value::as_i64);
+                let h = val.get("height").and_then(Value::as_i64);
+                if let (Some(w), Some(h)) = (w, h) {
+                    let w_ok = bounds.min_width.is_none_or(|lo| w >= lo)
+                        && bounds.max_width.is_none_or(|hi| w <= hi);
+                    let h_ok = bounds.min_height.is_none_or(|lo| h >= lo)
+                        && bounds.max_height.is_none_or(|hi| h <= hi);
+                    if w_ok && h_ok {
+                        allowed_screens.insert(b85.as_str());
+                    }
+                }
+            }
+        }
+        if allowed_screens.is_empty() {
+            base_evidence.clone()
+        } else {
+            let mut ev = base_evidence.clone();
+            ev.insert(screen_idx, allowed_screens);
+            ev
+        }
+    } else {
+        base_evidence.clone()
+    };
+
+    let mut rng = rand::thread_rng();
+    let mut chosen_sampled: Option<Vec<&str>> = None;
+    for attempt in 0..20 {
+        let ev = if attempt < 15 {
+            &constrained_evidence
+        } else {
+            &base_evidence
+        };
+        let sampled = model
+            .generate_consistent_sample(ev, &mut rng)
+            .or_else(|_| model.generate_consistent_sample(&base_evidence, &mut rng))?;
+        let gpu_b85 = sampled[gpu_idx];
+        if gpu_b85.is_empty() {
+            continue;
+        }
+        let Ok(gpu_val) = model.lookup_json(gpu_b85) else {
+            continue;
+        };
+        if !is_usable_chrome_gpu_value(&gpu_val, os_short) {
+            continue;
+        }
+        let renderer = gpu_val.get("renderer").and_then(Value::as_str).unwrap_or("");
+        let webgl_ok = model
+            .nodes_by_lower
+            .get("webgl")
+            .and_then(|&idx| model.lookup_json(sampled[idx]).ok())
+            .is_some_and(|w| w.get("renderer").and_then(Value::as_str) == Some(renderer));
+        let webgl2_ok = model
+            .nodes_by_lower
+            .get("webgl2")
+            .and_then(|&idx| model.lookup_json(sampled[idx]).ok())
+            .is_some_and(|w| w.get("renderer").and_then(Value::as_str) == Some(renderer));
+        chosen_sampled = Some(sampled);
+        if webgl_ok && webgl2_ok {
+            break;
+        }
+    }
+
+    let sampled = chosen_sampled
+        .ok_or_else(|| anyhow!("Could not sample a valid Chrome GPU identity for {os_short}"))?;
+
+    let mut root = Map::new();
+    for node_name in [
+        "navigator.userAgent",
+        "navigator.platform",
+        "navigator.hardwareConcurrency",
+        "navigator.deviceMemory",
+        "navigator.maxTouchPoints",
+        "screen",
+        "window",
+        "gpu",
+        "webgl",
+        "webgl2",
+        "mediaDecoderSupport",
+        "rtcCapabilities.video",
+        "os",
+        "browser",
+    ] {
+        if let Some(&idx) = model.nodes_by_lower.get(&node_name.to_ascii_lowercase()) {
+            let b85 = sampled[idx];
+            if !b85.is_empty() {
+                if let Ok(val) = model.lookup_json(b85) {
+                    insert_unflattened(&mut root, &model.nodes[idx].name, val);
+                }
+            }
+        }
+    }
+
+    // Ensure WebGL1/WebGL2 limits match the drawn GPU renderer
+    let gpu_b85 = sampled[gpu_idx];
+    let gpu_renderer = root
+        .get("gpu")
+        .and_then(|g| g.get("renderer"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let mut webgl_props = Map::new();
+    let w1_match = root
+        .get("webgl")
+        .and_then(|w| w.get("renderer"))
+        .and_then(Value::as_str)
+        == Some(gpu_renderer.as_str());
+    let w2_match = root
+        .get("webgl2")
+        .and_then(|w| w.get("renderer"))
+        .and_then(Value::as_str)
+        == Some(gpu_renderer.as_str());
+
+    if w1_match && w2_match {
+        if let Some(w1) = root.get("webgl").and_then(Value::as_object) {
+            webgl_props.extend(chrome_webgl_context_config("webGl", w1));
+        }
+        if let Some(w2) = root.get("webgl2").and_then(Value::as_object) {
+            webgl_props.extend(chrome_webgl_context_config("webGl2", w2));
+        }
+    } else if !gpu_b85.is_empty() {
+        if let Ok(w1_list) = model.trace_browser("chrome", "webgl", os_short, &[("gpu", gpu_b85)]) {
+            let matching_w1: Vec<&TraceEntry> = w1_list
+                .iter()
+                .filter(|e| e.value.get("renderer").and_then(Value::as_str) == Some(gpu_renderer.as_str()))
+                .collect();
+            let mut det = DetRng::new(rng.gen());
+            if let Some(w1_entry) = det.choose_weighted(&matching_w1, |e| e.probability) {
+                if let Some(w1_obj) = w1_entry.value.as_object() {
+                    webgl_props.extend(chrome_webgl_context_config("webGl", w1_obj));
+                }
+                if let Ok(w2_list) = model.trace_browser(
+                    "chrome",
+                    "webgl2",
+                    os_short,
+                    &[("gpu", gpu_b85), ("webgl", w1_entry.b85.as_str())],
+                ) {
+                    let matching_w2: Vec<&TraceEntry> = w2_list
+                        .iter()
+                        .filter(|e| {
+                            e.value.get("renderer").and_then(Value::as_str)
+                                == Some(gpu_renderer.as_str())
+                        })
+                        .collect();
+                    if let Some(w2_entry) = det.choose_weighted(&matching_w2, |e| e.probability) {
+                        if let Some(w2_obj) = w2_entry.value.as_object() {
+                            webgl_props.extend(chrome_webgl_context_config("webGl2", w2_obj));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    root.insert("webgl_props".into(), Value::Object(webgl_props));
+
+    let mut fp = Value::Object(root);
     if let Some((outer_w, outer_h)) = window {
         handle_window_size(&mut fp, outer_w, outer_h);
     }
@@ -1227,4 +1599,55 @@ pub fn sample_webgl_for_screen(
         .choose_weighted(&candidates, |e| e.probability)
         .ok_or_else(|| anyhow!("Failed to choose GPU candidate"))?;
     build_webgl_config_for_gpu_entry(os_short, chosen, &mut rng)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_generate_chrome_fingerprint_across_os_and_bounds() {
+        for (os, expected_plat) in [
+            ("windows", "Win32"),
+            ("macos", "MacIntel"),
+            ("linux", "Linux x86_64"),
+        ] {
+            let bounds = ScreenBounds {
+                min_width: Some(1280),
+                max_width: Some(2560),
+                min_height: Some(720),
+                max_height: Some(1600),
+            };
+            let fp = generate_chrome_fingerprint(os, Some(bounds), None).unwrap();
+            let obj = fp.as_object().unwrap();
+
+            let nav = obj["navigator"].as_object().unwrap();
+            assert_eq!(nav["platform"], expected_plat);
+            let ua = nav["userAgent"].as_str().unwrap();
+            assert!(ua.contains("Chrome/") || ua.contains("AppleWebKit/"), "unexpected UA: {ua}");
+
+            let gpu = obj["gpu"].as_object().unwrap();
+            let renderer = gpu["renderer"].as_str().unwrap();
+            assert!(!renderer.is_empty());
+            assert!(!is_software_renderer(renderer));
+            assert!(chrome_gpu_fits_os(renderer, os));
+
+            let mem = draw_chrome_device_memory(
+                match os {
+                    "windows" => "win",
+                    "macos" => "mac",
+                    _ => "lin",
+                },
+                nav.get("hardwareConcurrency").and_then(Value::as_i64),
+                42,
+            );
+            assert!(mem.is_some_and(|v| v > 0.0));
+        }
+
+        // Contradictory evidence in strict mode is rejected
+        let mut invalid = Map::new();
+        invalid.insert("os".into(), json!("mac"));
+        invalid.insert("navigator.platform".into(), json!("Win32"));
+        assert!(generate_with_constraints(&invalid, true).is_err());
+    }
 }

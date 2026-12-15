@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::{fs, net::IpAddr, path::{Path, PathBuf}, time::{Duration, Instant}};
-use crate::{files::reject_link, store::{new_id, string}};
+use crate::{engine::clean_display_path, files::reject_link, store::{new_id, string}};
 
 pub(crate) struct IpSync {
     pub addon_dir: PathBuf,
@@ -43,7 +43,12 @@ impl IpSync {
             {"name": "fail", "type": "function", "async": true, "parameters": [{"name": "message", "type": "string"}]}
         ]}]);
         let settings = json!({"endpoints": endpoints});
-        let native_settings = json!({"token": token, "statePath": state_path, "tmpPath": state_tmp, "proxyPrefs": proxy_prefs});
+        let native_settings = json!({
+            "token": token,
+            "statePath": clean_display_path(&state_path),
+            "tmpPath": clean_display_path(&state_tmp),
+            "proxyPrefs": proxy_prefs
+        });
         let files = [
             ("manifest.json", serde_json::to_string(&manifest)?),
             ("schema.json", serde_json::to_string(&schema)?),

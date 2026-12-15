@@ -16,12 +16,14 @@ use std::{
 };
 
 use crate::{
+    engine::{engine_of, strip_engine_prefix, ENGINE_CAMOUCAT, ENGINE_CAMOUWOLF},
     files::reject_link,
     fpgen::{
         self, gpu_fits_os, gpu_screen_is_plausible, intel_mac_misfit,
-        is_software_renderer, sample_webgl_for_screen, webgl_for_gpu, DetRng,
+        is_software_renderer, sample_webgl_for_screen, webgl_for_gpu, DetRng, ScreenBounds,
     },
     store::{safe_component, string, utcnow, Store},
+    versions::version_sort_key,
 };
 
 const FONTS_RAW: &str = include_str!("../data/fonts.json");
@@ -35,11 +37,29 @@ const PRESETS_RAW: &str = include_str!("../data/fingerprint-presets.json");
 const PRESETS_V150_RAW: &str = include_str!("../data/fingerprint-presets-v150.json");
 const PROPERTIES_RAW: &str = include_str!("../data/properties.json");
 
+const CAMOUWOLF_PROPERTIES_RAW: &str = include_str!("../data/camouwolf-properties.json");
+const CAMOUWOLF_BUNDLE_FONTS_RAW: &str = include_str!("../data/camouwolf-bundle-fonts.json");
+const CAMOUWOLF_LANGUAGES_RAW: &str = include_str!("../data/camouwolf-chrome-languages.json");
+const CAMOUWOLF_SYSTEM_COLORS_RAW: &str = include_str!("../data/camouwolf-system-colors.json");
+const CAMOUWOLF_LAUNCHER_CONSTANTS_RAW: &str = include_str!("../data/camouwolf-launcher-constants.json");
+
 pub const SOURCE_URL: &str =
-    "https://api.github.com/repos/daijro/camoufox/contents/python/src/camoufox";
-pub const RAW_SOURCE_PREFIX: &str = "https://raw.githubusercontent.com/daijro/camoufox/";
+    "https://api.github.com/repos/CamouBrowser/camoucore/contents/python/camoucat/src";
+pub const RAW_SOURCE_PREFIX: &str = "https://raw.githubusercontent.com/CamouBrowser/camoucore/";
 pub const MAX_DATA_BYTES: usize = 8 * 1024 * 1024;
 const PRESETS_V150_MIN_FF: u32 = 149;
+const DEFAULT_CAMOUCAT_MAJOR: u32 = 159;
+const DEFAULT_CAMOUWOLF_MAJOR: u32 = 158;
+
+pub const CAMOUWOLF_LAUNCHER_CARRIED_KEYS: &[&str] = &[
+    "window.outerWidth",
+    "window.outerHeight",
+    "window.screenX",
+    "window.screenY",
+    "geolocation:latitude",
+    "geolocation:longitude",
+    "geolocation:accuracy",
+];
 
 const MODERN_SCREEN_FLOOR: (i64, i64) = (1366, 768);
 const BROWSER_CHROME_HEIGHT: i64 = 86;
@@ -117,6 +137,11 @@ struct CatalogData {
     presets_base: Value,
     presets_v150: Value,
     properties: HashMap<String, PropertySpec>,
+    camouwolf_properties: HashMap<String, PropertySpec>,
+    camouwolf_bundle_fonts: HashMap<String, HashSet<String>>,
+    camouwolf_languages: Value,
+    camouwolf_system_colors: Value,
+    camouwolf_constants: Value,
 }
 
 static CATALOGS: LazyLock<CatalogData> = LazyLock::new(|| {
@@ -177,6 +202,31 @@ static CATALOGS: LazyLock<CatalogData> = LazyLock::new(|| {
         serde_json::from_str(PRESETS_V150_RAW).expect("valid fingerprint-presets-v150.json");
 
     let properties = parse_properties_json(PROPERTIES_RAW).expect("valid bundled properties.json");
+    let camouwolf_properties =
+        parse_properties_json(CAMOUWOLF_PROPERTIES_RAW).expect("valid camouwolf properties.json");
+
+    let wolf_fonts_val: Value =
+        serde_json::from_str(CAMOUWOLF_BUNDLE_FONTS_RAW).expect("valid camouwolf bundle-fonts.json");
+    let mut camouwolf_bundle_fonts = HashMap::new();
+    if let Some(families_obj) = wolf_fonts_val.get("families").and_then(Value::as_object) {
+        for (os_k, arr) in families_obj {
+            let set = arr
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_ascii_lowercase()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            camouwolf_bundle_fonts.insert(os_k.clone(), set);
+        }
+    }
+    let camouwolf_languages: Value =
+        serde_json::from_str(CAMOUWOLF_LANGUAGES_RAW).expect("valid camouwolf chrome-languages.json");
+    let camouwolf_system_colors: Value =
+        serde_json::from_str(CAMOUWOLF_SYSTEM_COLORS_RAW).expect("valid camouwolf system-colors.json");
+    let camouwolf_constants: Value = serde_json::from_str(CAMOUWOLF_LAUNCHER_CONSTANTS_RAW)
+        .expect("valid camouwolf launcher-constants.json");
 
     CatalogData {
         fonts,
@@ -189,6 +239,11 @@ static CATALOGS: LazyLock<CatalogData> = LazyLock::new(|| {
         presets_base,
         presets_v150,
         properties,
+        camouwolf_properties,
+        camouwolf_bundle_fonts,
+        camouwolf_languages,
+        camouwolf_system_colors,
+        camouwolf_constants,
     }
 });
 
@@ -221,14 +276,64 @@ pub fn parse_major_version(ver: Option<&str>) -> u32 {
     static DIGIT_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\d+").expect("static digit regex"));
     let Some(v) = ver else {
-        return 135;
+        return DEFAULT_CAMOUCAT_MAJOR;
     };
-    let clean = v.trim().trim_start_matches(['v', 'V']);
+    let clean = strip_engine_prefix(v).trim_start_matches(['v', 'V']);
     DIGIT_RE
         .find(clean)
         .and_then(|m| m.as_str().parse::<u32>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or(135)
+        .unwrap_or(DEFAULT_CAMOUCAT_MAJOR)
+}
+
+pub fn camouwolf_properties_schema() -> &'static HashMap<String, PropertySpec> {
+    &CATALOGS.camouwolf_properties
+}
+
+fn resolve_camouwolf_languages(full_locale: &str, lang: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let push_unique = |list: &mut Vec<String>, item: &str| {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && !list.iter().any(|existing| existing == trimmed) {
+            list.push(trimmed.to_owned());
+        }
+    };
+
+    let data = &CATALOGS.camouwolf_languages;
+    if let Some(lists) = data.get("lists").and_then(Value::as_object) {
+        if let Some(matched) = lists
+            .get(full_locale)
+            .or_else(|| lists.get(lang))
+            .and_then(Value::as_array)
+        {
+            for item in matched.iter().filter_map(Value::as_str) {
+                push_unique(&mut out, item);
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        push_unique(&mut out, full_locale);
+        push_unique(&mut out, lang);
+        let fallback_key = data
+            .get("fallback")
+            .and_then(Value::as_str)
+            .unwrap_or("en-US");
+        if let Some(fb_list) = lists.get(fallback_key).and_then(Value::as_array) {
+            for item in fb_list.iter().filter_map(Value::as_str) {
+                push_unique(&mut out, item);
+            }
+        }
+    } else {
+        push_unique(&mut out, full_locale);
+        push_unique(&mut out, lang);
+        push_unique(&mut out, "en-US");
+        push_unique(&mut out, "en");
+    }
+    if out.is_empty() {
+        out.push("en-US".to_owned());
+    }
+    out
 }
 
 fn resolve_os_pair(raw_os: Option<&str>) -> Result<(&'static str, &'static str)> {
@@ -296,6 +401,14 @@ fn rewrite_ff_version_in_ua(ua: &str, major: u32) -> String {
         .into_owned()
 }
 
+fn rewrite_chrome_version_in_ua(ua: &str, major: u32) -> String {
+    static CHROME_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"Chrome/\d+(?:\.\d+)*").expect("static chrome regex"));
+    CHROME_RE
+        .replace_all(ua, format!("Chrome/{major}.0.0.0"))
+        .into_owned()
+}
+
 fn compute_initial_seed(config: &Map<String, Value>, salt: u64) -> u64 {
     let mut hasher = Sha256::new();
     for key in [
@@ -326,7 +439,14 @@ pub fn identity_seed_from_config(config: &Map<String, Value>) -> u64 {
         .unwrap_or(1);
     let mut hasher = Sha256::new();
     hasher.update(audio_seed.to_be_bytes());
-    for key in ["navigator.platform", "screen.width", "screen.height"] {
+    for key in [
+        "canvas:farblingToken",
+        "navigator.platform",
+        "screen.width",
+        "screen.height",
+        "webGl:renderer",
+        "navigator.hardwareConcurrency",
+    ] {
         hasher.update(b"|");
         if let Some(val) = config.get(key) {
             match val {
@@ -1884,12 +2004,37 @@ fn load_external_properties(properties_path: Option<&Path>) -> Option<HashMap<St
     None
 }
 
+pub fn validate_camouwolf_voices(voices: &Value) -> Result<()> {
+    let arr = voices
+        .as_array()
+        .ok_or_else(|| anyhow!("Invalid type for property voices: expected array"))?;
+    for (idx, voice) in arr.iter().enumerate() {
+        if !voice.is_string() {
+            bail!("Invalid voices[{idx}]: expected pipe-delimited voice string");
+        }
+    }
+    Ok(())
+}
+
 pub fn sanitize_for_browser(config: &mut Value, properties_path: Option<&Path>) -> Result<()> {
+    sanitize_for_browser_with_engine(config, ENGINE_CAMOUCAT, properties_path)
+}
+
+pub fn sanitize_for_browser_with_engine(
+    config: &mut Value,
+    engine: &str,
+    properties_path: Option<&Path>,
+) -> Result<()> {
     let map = config
         .as_object_mut()
         .ok_or_else(|| anyhow!("Fingerprint config must be a JSON object"))?;
     let external = load_external_properties(properties_path);
-    let specs = external.as_ref().unwrap_or(&CATALOGS.properties);
+    let fallback = if engine == ENGINE_CAMOUWOLF {
+        &CATALOGS.camouwolf_properties
+    } else {
+        &CATALOGS.properties
+    };
+    let specs = external.as_ref().unwrap_or(fallback);
 
     map.retain(|k, _| specs.get(k).is_some_and(|spec| !spec.removed));
 
@@ -1902,25 +2047,47 @@ pub fn sanitize_for_browser(config: &mut Value, properties_path: Option<&Path>) 
             );
         }
         if key == "voices" {
-            validate_voices(val)?;
+            if engine == ENGINE_CAMOUWOLF {
+                validate_camouwolf_voices(val)?;
+            } else {
+                validate_voices(val)?;
+            }
         }
     }
     Ok(())
 }
 
 pub fn validate_config(config: &Value, properties_path: Option<&Path>) -> Result<()> {
+    validate_config_for_engine(config, ENGINE_CAMOUCAT, properties_path)
+}
+
+pub fn validate_config_for_engine(
+    config: &Value,
+    engine: &str,
+    properties_path: Option<&Path>,
+) -> Result<()> {
     let map = config
         .as_object()
         .ok_or_else(|| anyhow!("Fingerprint config must be a JSON object"))?;
     let external = load_external_properties(properties_path);
-    let specs = external.as_ref().unwrap_or(&CATALOGS.properties);
+    let fallback = if engine == ENGINE_CAMOUWOLF {
+        &CATALOGS.camouwolf_properties
+    } else {
+        &CATALOGS.properties
+    };
+    let specs = external.as_ref().unwrap_or(fallback);
+    let label = if engine == ENGINE_CAMOUWOLF {
+        "Camouwolf"
+    } else {
+        "Camoucat"
+    };
 
     for (key, val) in map {
         let Some(spec) = specs.get(key) else {
-            bail!("Unsupported Camoufox property: {key}");
+            bail!("Unsupported {label} property: {key}");
         };
         if spec.removed {
-            bail!("Removed Camoufox property: {key}");
+            bail!("Removed {label} property: {key}");
         }
         if !validate_value_type(val, &spec.expected_type) {
             bail!(
@@ -1929,7 +2096,11 @@ pub fn validate_config(config: &Value, properties_path: Option<&Path>) -> Result
             );
         }
         if key == "voices" {
-            validate_voices(val)?;
+            if engine == ENGINE_CAMOUWOLF {
+                validate_camouwolf_voices(val)?;
+            } else {
+                validate_voices(val)?;
+            }
         }
     }
     Ok(())
@@ -2084,38 +2255,122 @@ impl FingerprintService {
         })
     }
 
-    fn resolve_version_and_path(&self, profile: &Value) -> (u32, Option<PathBuf>) {
-        let explicit = string(profile, "browser_version");
-        let installed = self.store.list("versions").unwrap_or_default();
-        if !explicit.is_empty() {
-            let major = parse_major_version(Some(explicit));
-            let path = installed
+    fn resolve_version_and_path(&self, profile: &Value) -> (u32, String, Option<PathBuf>) {
+        let target_engine = engine_of(profile);
+        let explicit = string(profile, "browser_version").trim();
+        let mut installed: Vec<Value> = self
+            .store
+            .list("versions")
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|v| {
+                engine_of(v) == target_engine && Path::new(string(v, "path")).is_file()
+            })
+            .collect();
+        installed.sort_by(|a, b| version_sort_key(b).cmp(&version_sort_key(a)));
+
+        let default_major = if target_engine == ENGINE_CAMOUWOLF {
+            DEFAULT_CAMOUWOLF_MAJOR
+        } else {
+            DEFAULT_CAMOUCAT_MAJOR
+        };
+
+        let matched = if !explicit.is_empty() {
+            installed
                 .iter()
                 .find(|v| string(v, "id") == explicit || string(v, "name") == explicit)
-                .map(|v| PathBuf::from(string(v, "path")))
-                .filter(|p| !p.as_os_str().is_empty());
-            (major, path)
-        } else if let Some(first) = installed.first() {
-            let ver_str = if !string(first, "id").is_empty() {
-                string(first, "id")
-            } else {
-                string(first, "name")
-            };
-            let major = parse_major_version(Some(ver_str));
-            let path = PathBuf::from(string(first, "path"));
-            (major, (!path.as_os_str().is_empty()).then_some(path))
+                .cloned()
         } else {
-            (135, None)
+            installed.first().cloned()
+        };
+
+        let ver_hint = if !explicit.is_empty() {
+            explicit.to_owned()
+        } else if let Some(ref rec) = matched {
+            let id = string(rec, "id");
+            if !id.is_empty() {
+                id.to_owned()
+            } else {
+                string(rec, "name").to_owned()
+            }
+        } else {
+            String::new()
+        };
+
+        let exe_path = matched
+            .as_ref()
+            .map(|v| PathBuf::from(string(v, "path")))
+            .filter(|p| !p.as_os_str().is_empty());
+
+        let mut major = if !ver_hint.is_empty() {
+            parse_major_version(Some(&ver_hint))
+        } else {
+            default_major
+        };
+        let mut full_ver = String::new();
+
+        if let Some(ref exe) = exe_path {
+            if let Some(parent) = exe.parent() {
+                let ver_file = parent.join("version.json");
+                if let Ok(raw) = fs::read_to_string(&ver_file) {
+                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                        if let Some(m) = val.get("milestone").and_then(Value::as_u64).filter(|&m| m > 0) {
+                            major = m as u32;
+                        }
+                        if let Some(v) = val.get("version").and_then(Value::as_str).map(str::trim) {
+                            if !v.is_empty() {
+                                full_ver = v.to_owned();
+                                if val.get("milestone").is_none() {
+                                    major = parse_major_version(Some(v));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
+
+        if full_ver.is_empty() {
+            let clean = strip_engine_prefix(&ver_hint).trim_start_matches(['v', 'V']);
+            let base_ver = clean.split('-').next().unwrap_or("").trim();
+            full_ver = if base_ver.split('.').count() >= 4 {
+                base_ver.to_owned()
+            } else {
+                format!("{major}.0.0.0")
+            };
+        }
+
+        (major, full_ver, exe_path)
     }
 
     pub fn generate(&self, profile: &Value) -> Result<Value> {
+        let target_engine = engine_of(profile);
         let (target_os, os_short) = resolve_os_pair(profile.get("os").and_then(Value::as_str))?;
-        let (major, exe_path) = self.resolve_version_and_path(profile);
+        let (major, full_version, exe_path) = self.resolve_version_and_path(profile);
         let requested_screen = profile
             .pointer("/fingerprint_meta/screen")
             .and_then(Value::as_str);
         let target_res = requested_screen.and_then(parse_screen_resolution);
+        let screen_bounds = target_res.map(|(w, h)| ScreenBounds {
+            min_width: Some(w),
+            max_width: Some(w),
+            min_height: Some(h),
+            max_height: Some(h),
+        });
+
+        if target_engine == ENGINE_CAMOUWOLF {
+            return self.generate_camouwolf(
+                profile,
+                target_os,
+                os_short,
+                major,
+                &full_version,
+                exe_path.as_deref(),
+                target_res,
+                screen_bounds,
+            );
+        }
+
         let use_preset = profile
             .pointer("/fingerprint_meta/use_preset")
             .and_then(Value::as_bool)
@@ -2138,13 +2393,10 @@ impl FingerprintService {
         }
 
         if config.is_empty() {
-            let fp = fpgen::generate_fingerprint(target_os, None, None)?;
+            let fp = fpgen::generate_fingerprint(target_os, screen_bounds, None)?;
             config = from_fpgen(&fp, major);
         }
 
-        repair_screen_orientation(&mut config);
-        fix_navigator_arch(&mut config, os_short);
-        fix_hardware_concurrency(&mut config);
         if let Some((w, h)) = target_res {
             config.insert("screen.width".into(), json!(w));
             config.insert("screen.height".into(), json!(h));
@@ -2158,19 +2410,18 @@ impl FingerprintService {
             ] {
                 config.remove(key);
             }
-        } else {
+        }
+        repair_screen_orientation(&mut config);
+        if target_res.is_none() {
             raise_screen_to_modern_floor(&mut config);
         }
+        fix_navigator_arch(&mut config, os_short);
+        fix_hardware_concurrency(&mut config);
         fix_screen_no_taskbar(&mut config, os_short);
         ensure_window_dimensions(&mut config);
         clamp_window_dimensions(&mut config);
         clamp_window_position(&mut config);
-        let base_seed = compute_initial_seed(&config, salt);
-        let audio_seed =
-            (((base_seed.wrapping_mul(2654435761).wrapping_add(97)) & 0xFFFF_FFFF) as u32).max(1);
-        config.insert("audio:seed".into(), json!(audio_seed));
-
-        let seed = identity_seed_from_config(&config);
+        let seed = compute_initial_seed(&config, salt);
         let loc_obj = profile.get("location").unwrap_or(&Value::Null);
         let raw_locale = loc_obj
             .get("locale")
@@ -2217,11 +2468,11 @@ impl FingerprintService {
         clamp_window_position(&mut config);
 
         let mut config_val = Value::Object(config);
-        self.apply_location(&mut config_val, loc_obj)?;
+        self.apply_location_for_engine(&mut config_val, loc_obj, ENGINE_CAMOUCAT, exe_path.as_deref())?;
         if let Some(ua) = config_val.get("navigator.userAgent").and_then(Value::as_str) {
             config_val["headers.User-Agent"] = json!(ua);
         }
-        sanitize_for_browser(&mut config_val, exe_path.as_deref())?;
+        sanitize_for_browser_with_engine(&mut config_val, ENGINE_CAMOUCAT, exe_path.as_deref())?;
 
         let _ = self.store.log(
             "INFO",
@@ -2242,9 +2493,307 @@ impl FingerprintService {
         Ok(config_val)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn generate_camouwolf(
+        &self,
+        profile: &Value,
+        target_os: &str,
+        os_short: &str,
+        major: u32,
+        full_version: &str,
+        exe_path: Option<&Path>,
+        target_res: Option<(i64, i64)>,
+        screen_bounds: Option<ScreenBounds>,
+    ) -> Result<Value> {
+        let fp = fpgen::generate_chrome_fingerprint(target_os, screen_bounds, None)?;
+        let salt: u64 = rand::thread_rng().gen();
+        let mut config = Map::new();
+
+        let ua_token = match os_short {
+            "win" => "Windows NT 10.0; Win64; x64",
+            "mac" => "Macintosh; Intel Mac OS X 10_15_7",
+            _ => "X11; Linux x86_64",
+        };
+        let nav_platform = match os_short {
+            "win" => "Win32",
+            "mac" => "MacIntel",
+            _ => "Linux x86_64",
+        };
+        let ch_platform = match os_short {
+            "win" => "Windows",
+            "mac" => "macOS",
+            _ => "Linux",
+        };
+        config.insert(
+            "navigator.userAgent".into(),
+            json!(format!(
+                "Mozilla/5.0 ({ua_token}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+            )),
+        );
+        config.insert("navigator.platform".into(), json!(nav_platform));
+        config.insert("navigator.vendor".into(), json!("Google Inc."));
+
+        if let Some(screen) = fp.get("screen").and_then(Value::as_object) {
+            for (src_k, dst_k) in [
+                ("width", "screen.width"),
+                ("height", "screen.height"),
+                ("availWidth", "screen.availWidth"),
+                ("availHeight", "screen.availHeight"),
+                ("availLeft", "screen.availLeft"),
+                ("availTop", "screen.availTop"),
+            ] {
+                if let Some(v) = screen.get(src_k).and_then(Value::as_i64) {
+                    let v = if dst_k.starts_with("screen.avail") || dst_k == "screen.width" || dst_k == "screen.height" {
+                        v.max(0)
+                    } else {
+                        v
+                    };
+                    config.insert(dst_k.into(), json!(v));
+                }
+            }
+        }
+        config.insert("screen.colorDepth".into(), json!(24));
+        config.insert("screen.pixelDepth".into(), json!(24));
+        config.insert("screen.isExtended".into(), json!(false));
+
+        if let Some(win) = fp.get("window").and_then(Value::as_object) {
+            for (src_k, dst_k) in [
+                ("outerWidth", "window.outerWidth"),
+                ("outerHeight", "window.outerHeight"),
+                ("screenX", "window.screenX"),
+                ("screenY", "window.screenY"),
+            ] {
+                if let Some(v) = win.get(src_k).and_then(Value::as_i64) {
+                    config.insert(dst_k.into(), json!(v));
+                }
+            }
+            if let Some(dpr) = win.get("devicePixelRatio").and_then(Value::as_f64).filter(|&v| v > 0.0 && v.is_finite()) {
+                let allowed = match os_short {
+                    "win" => PLAUSIBLE_DPR_WIN,
+                    "mac" => PLAUSIBLE_DPR_MAC,
+                    _ => PLAUSIBLE_DPR_LIN,
+                };
+                let nearest = allowed
+                    .iter()
+                    .copied()
+                    .min_by(|a, b| (a - dpr).abs().total_cmp(&(b - dpr).abs()))
+                    .unwrap_or(1.0);
+                config.insert("window.devicePixelRatio".into(), json!(nearest));
+            }
+        }
+        config.entry("window.devicePixelRatio".to_owned()).or_insert_with(|| json!(1.0));
+
+        if let Some((w, h)) = target_res {
+            config.insert("screen.width".into(), json!(w));
+            config.insert("screen.height".into(), json!(h));
+            for key in [
+                "screen.availWidth",
+                "screen.availHeight",
+                "window.outerWidth",
+                "window.outerHeight",
+            ] {
+                config.remove(key);
+            }
+        }
+        repair_screen_orientation(&mut config);
+        if target_res.is_none() {
+            raise_screen_to_modern_floor(&mut config);
+        }
+        fix_screen_no_taskbar(&mut config, os_short);
+        ensure_window_dimensions(&mut config);
+        clamp_window_dimensions(&mut config);
+        clamp_window_position(&mut config);
+
+        if let Some(gpu) = fp.get("gpu").and_then(Value::as_object) {
+            if let Some(v) = gpu.get("vendor").and_then(Value::as_str) {
+                config.insert("webGl:vendor".into(), json!(v));
+            }
+            if let Some(r) = gpu.get("renderer").and_then(Value::as_str) {
+                config.insert("webGl:renderer".into(), json!(r));
+            }
+        }
+        if let Some(wgl) = fp.get("webgl_props").and_then(Value::as_object) {
+            for (k, v) in wgl {
+                config.insert(k.clone(), v.clone());
+            }
+        }
+        config.insert(
+            "webGpu:preferredCanvasFormat".into(),
+            json!(if os_short == "lin" { "rgba8unorm" } else { "bgra8unorm" }),
+        );
+
+        let mut hc = fp
+            .get("navigator")
+            .and_then(|n| n.get("hardwareConcurrency"))
+            .and_then(Value::as_i64)
+            .unwrap_or(8);
+        if let Some(&snapped) = PLAUSIBLE_CORE_COUNTS.iter().filter(|&&c| c <= hc).max() {
+            hc = snapped;
+        } else {
+            hc = PLAUSIBLE_CORE_COUNTS[0];
+        }
+        let renderer = config.get("webGl:renderer").and_then(Value::as_str).unwrap_or("");
+        let is_apple_silicon = os_short == "mac" && renderer.contains("Apple M");
+        if is_apple_silicon && !APPLE_SILICON_CORES.contains(&hc) {
+            hc = APPLE_SILICON_CORES
+                .iter()
+                .copied()
+                .find(|&c| c >= hc)
+                .unwrap_or(*APPLE_SILICON_CORES.last().unwrap());
+        }
+        config.insert("navigator.hardwareConcurrency".into(), json!(hc));
+
+        let mtp = if os_short == "mac" {
+            0
+        } else {
+            fp.get("navigator")
+                .and_then(|n| n.get("maxTouchPoints"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .clamp(0, MAX_PLAUSIBLE_TOUCH_POINTS)
+        };
+        config.insert("navigator.maxTouchPoints".into(), json!(mtp));
+
+        let base_seed = compute_initial_seed(&config, salt);
+        let mut rng = DetRng::new(base_seed);
+
+        let dev_mem = if is_apple_silicon {
+            8.0
+        } else {
+            let floor = if os_short == "mac" || hc >= 12 { 4.0 } else { 2.0 };
+            let drawn = fp
+                .get("navigator")
+                .and_then(|n| n.get("deviceMemory"))
+                .and_then(Value::as_f64)
+                .or_else(|| fpgen::draw_chrome_device_memory(os_short, Some(hc), base_seed))
+                .unwrap_or(8.0);
+            if drawn >= floor { drawn } else { floor }
+        };
+        config.insert("navigator.deviceMemory".into(), json!(dev_mem));
+
+        let platform_versions: &[&str] = match os_short {
+            "win" => &["10.0.0", "13.0.0", "14.0.0", "15.0.0", "19.0.0"],
+            "mac" => &["14.5.0", "14.6.1", "15.1.0", "15.2.0", "15.3.1"],
+            _ => &["6.8.0", "6.11.0", "6.12.0"],
+        };
+        let pver = platform_versions[rng.gen_range(platform_versions.len())];
+        config.insert("userAgentData.platform".into(), json!(ch_platform));
+        config.insert("userAgentData.platformVersion".into(), json!(pver));
+        config.insert(
+            "userAgentData.architecture".into(),
+            json!(if is_apple_silicon { "arm" } else { "x86" }),
+        );
+        config.insert("userAgentData.bitness".into(), json!("64"));
+        config.insert("userAgentData.model".into(), json!(""));
+        config.insert("userAgentData.uaFullVersion".into(), json!(full_version));
+        config.insert("userAgentData.mobile".into(), json!(false));
+        config.insert("userAgentData.wow64".into(), json!(false));
+
+        let loc_obj = profile.get("location").unwrap_or(&Value::Null);
+        let raw_locale = loc_obj
+            .get("locale")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("en-US");
+
+        // Fonts filtered against Camouwolf's shipped font bundle
+        let mut wolf_fonts = generate_random_font_subset(target_os, base_seed, Some(raw_locale));
+        if let Some(ess) = CATALOGS
+            .camouwolf_constants
+            .pointer(&format!("/essentialFonts/{os_short}"))
+            .and_then(Value::as_array)
+        {
+            for item in ess.iter().filter_map(Value::as_str) {
+                if !wolf_fonts.iter().any(|f| f.eq_ignore_ascii_case(item)) {
+                    wolf_fonts.push(item.to_owned());
+                }
+            }
+        }
+        if let Some(bundle_set) = CATALOGS.camouwolf_bundle_fonts.get(os_short) {
+            wolf_fonts.retain(|f| bundle_set.contains(&f.to_ascii_lowercase()));
+        }
+        config.insert("fonts".into(), json!(wolf_fonts));
+
+        // Enumerated media devices (Camouwolf pre-permission format)
+        let enumerated = if os_short == "lin" {
+            json!(["audioinput|||", "audiooutput|||"])
+        } else {
+            json!(["audioinput|||", "videoinput|||", "audiooutput|||"])
+        };
+        config.insert("mediaDevices:enumerated".into(), enumerated);
+
+        if let Some(colors) = CATALOGS.camouwolf_system_colors.get(target_os) {
+            if colors.is_object() {
+                config.insert("systemColors".into(), colors.clone());
+            }
+        }
+
+        let sample_rate = if os_short == "mac" && rng.next_f64() < 0.3 {
+            44100
+        } else {
+            48000
+        };
+        let latency = [0.01, 0.02, 0.03, 0.04][rng.gen_range(4)];
+        config.insert("AudioContext:sampleRate".into(), json!(sample_rate));
+        config.insert("AudioContext:outputLatency".into(), json!(latency));
+        config.insert("AudioContext:maxChannelCount".into(), json!(2));
+
+        let rtts = [50, 50, 100];
+        let downlinks = [10.0, 10.0, 10.0, 6.2, 1.55];
+        config.insert("connection.rtt".into(), json!(rtts[rng.gen_range(rtts.len())]));
+        config.insert(
+            "connection.downlink".into(),
+            json!(downlinks[rng.gen_range(downlinks.len())]),
+        );
+        config.insert("battery:charging".into(), json!(true));
+        config.insert("battery:level".into(), json!(1.0));
+        config.insert(
+            "canvas:farblingToken".into(),
+            json!(format!("{:016x}{:016x}", rng.next_u64(), rng.next_u64())),
+        );
+
+        let mut config_val = Value::Object(config);
+        self.apply_location_for_engine(
+            &mut config_val,
+            loc_obj,
+            ENGINE_CAMOUWOLF,
+            exe_path,
+        )?;
+        sanitize_for_browser_with_engine(&mut config_val, ENGINE_CAMOUWOLF, exe_path)?;
+
+        let _ = self.store.log(
+            "INFO",
+            &format!(
+                "Generated Camouwolf fingerprint for {}: UA: {}, screen: {}x{}",
+                if string(profile, "name").is_empty() {
+                    "profile"
+                } else {
+                    string(profile, "name")
+                },
+                string(&config_val, "navigator.userAgent"),
+                config_val["screen.width"],
+                config_val["screen.height"]
+            ),
+            string(profile, "id"),
+        );
+
+        Ok(config_val)
+    }
+
     pub fn apply_location(&self, config: &mut Value, location: &Value) -> Result<()> {
+        self.apply_location_for_engine(config, location, ENGINE_CAMOUCAT, None)
+    }
+
+    pub fn apply_location_for_engine(
+        &self,
+        config: &mut Value,
+        location: &Value,
+        engine: &str,
+        exe_path: Option<&Path>,
+    ) -> Result<()> {
         if config.as_object().is_none_or(|m| m.is_empty()) {
-            *config = self.generate(&json!({ "location": location }))?;
+            *config = self.generate(&json!({ "engine": engine, "location": location }))?;
             return Ok(());
         }
         let fp = config
@@ -2262,17 +2811,20 @@ impl FingerprintService {
             .split(['-', '_'])
             .filter(|s| !s.is_empty())
             .collect();
-        let (lang, region, script_opt) = if parts.len() >= 3 && parts[1].len() == 4 {
-            let s = parts[1];
-            let script = format!(
-                "{}{}",
-                s[..1].to_ascii_uppercase(),
-                s[1..].to_ascii_lowercase()
-            );
+        let (lang, region, script_opt) = if parts.len() >= 3 && parts[1].chars().count() == 4 {
+            let mut chars = parts[1].chars();
+            let script = match chars.next() {
+                Some(first) => format!(
+                    "{}{}",
+                    first.to_ascii_uppercase(),
+                    chars.as_str().to_ascii_lowercase()
+                ),
+                None => String::new(),
+            };
             (
                 parts[0].to_ascii_lowercase(),
                 parts[2].to_ascii_uppercase(),
-                Some(script),
+                (!script.is_empty()).then_some(script),
             )
         } else if parts.len() >= 2 {
             (
@@ -2295,24 +2847,36 @@ impl FingerprintService {
             )
         };
 
-        fp.insert("locale:language".into(), json!(lang));
-        fp.insert("locale:region".into(), json!(region));
-        if let Some(script) = &script_opt {
-            fp.insert("locale:script".into(), json!(script));
-        } else {
-            fp.remove("locale:script");
-        }
         let full_locale = if let Some(script) = &script_opt {
             format!("{lang}-{script}-{region}")
         } else {
             format!("{lang}-{region}")
         };
-        let accept_languages = if lang == "en" {
-            format!("{full_locale},en;q=0.5")
+
+        if engine == ENGINE_CAMOUWOLF {
+            fp.remove("locale:language");
+            fp.remove("locale:region");
+            fp.remove("locale:script");
+            fp.remove("headers.Accept-Language");
+            fp.remove("voices:blockIfNotDefined");
+            fp.insert("locale:intl".into(), json!(full_locale));
+            let langs = resolve_camouwolf_languages(&full_locale, &lang);
+            fp.insert("navigator.languages".into(), json!(langs));
         } else {
-            format!("{full_locale},{lang};q=0.9,en-US;q=0.8,en;q=0.7")
-        };
-        fp.insert("headers.Accept-Language".into(), json!(accept_languages));
+            fp.insert("locale:language".into(), json!(lang));
+            fp.insert("locale:region".into(), json!(region));
+            if let Some(script) = &script_opt {
+                fp.insert("locale:script".into(), json!(script));
+            } else {
+                fp.remove("locale:script");
+            }
+            let accept_languages = if lang == "en" {
+                format!("{full_locale},en;q=0.5")
+            } else {
+                format!("{full_locale},{lang};q=0.9,en-US;q=0.8,en;q=0.7")
+            };
+            fp.insert("headers.Accept-Language".into(), json!(accept_languages));
+        }
 
         if let Some(tz_val) = location.get("timezone") {
             if tz_val.is_null() {
@@ -2367,28 +2931,85 @@ impl FingerprintService {
         }
 
         let (target_os, _) = infer_os_pair_from_config(fp);
-        let seed = identity_seed_from_config(fp);
+        let seed = if engine == ENGINE_CAMOUWOLF {
+            compute_initial_seed(fp, 1)
+        } else {
+            identity_seed_from_config(fp)
+        };
         let voice_locale = format!("{lang}-{region}");
-        fp.insert(
-            "voices".into(),
-            json!(generate_random_voice_subset(
-                target_os,
-                Some(&voice_locale),
-                seed
-            )),
-        );
-        fp.insert("voices:blockIfNotDefined".into(), json!(true));
+        let raw_voices = generate_random_voice_subset(target_os, Some(&voice_locale), seed);
 
-        sanitize_for_browser(config, None)
+        if engine == ENGINE_CAMOUWOLF {
+            let packed: Vec<Value> = raw_voices
+                .into_iter()
+                .filter_map(|v| {
+                    let is_local = v.get("isLocalService").and_then(Value::as_bool).unwrap_or(false);
+                    if !is_local {
+                        return None;
+                    }
+                    let name = v.get("name").and_then(Value::as_str)?;
+                    let vlang = v.get("lang").and_then(Value::as_str)?;
+                    let uri = v.get("voiceUri").and_then(Value::as_str).unwrap_or(name);
+                    let is_def = v.get("isDefault").and_then(Value::as_bool).unwrap_or(false);
+                    if name.contains('|') || vlang.contains('|') || uri.contains('|') {
+                        return None;
+                    }
+                    Some(json!(format!(
+                        "{name}|{vlang}|{uri}|1|{}",
+                        if is_def { "1" } else { "0" }
+                    )))
+                })
+                .collect();
+            fp.insert("voices".into(), json!(packed));
+        } else {
+            fp.insert("voices".into(), json!(raw_voices));
+            fp.insert("voices:blockIfNotDefined".into(), json!(true));
+        }
+
+        if exe_path.is_some() || engine == ENGINE_CAMOUWOLF {
+            sanitize_for_browser_with_engine(config, engine, exe_path)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn retarget_version(&self, config: &mut Value, major: u32) -> Result<()> {
+        self.retarget_version_for_engine(config, major, None, ENGINE_CAMOUCAT, None)
+    }
+
+    pub fn retarget_version_for_engine(
+        &self,
+        config: &mut Value,
+        major: u32,
+        full_version: Option<&str>,
+        engine: &str,
+        exe_path: Option<&Path>,
+    ) -> Result<()> {
         if major == 0 {
-            bail!("Invalid Firefox major version: 0");
+            bail!("Invalid browser major version: 0");
         }
         let fp = config
             .as_object_mut()
             .ok_or_else(|| anyhow!("Fingerprint config must be a JSON object"))?;
+
+        if engine == ENGINE_CAMOUWOLF {
+            if let Some(ua) = fp.get("navigator.userAgent").and_then(Value::as_str) {
+                fp.insert(
+                    "navigator.userAgent".into(),
+                    json!(rewrite_chrome_version_in_ua(ua, major)),
+                );
+            }
+            let full_ver = full_version
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{major}.0.0.0"));
+            fp.insert("userAgentData.uaFullVersion".into(), json!(full_ver));
+            if exe_path.is_some() {
+                return sanitize_for_browser_with_engine(config, ENGINE_CAMOUWOLF, exe_path);
+            }
+            return Ok(());
+        }
 
         for key in ["navigator.userAgent", "headers.User-Agent"] {
             if let Some(ua) = fp.get(key).and_then(Value::as_str) {
@@ -2411,7 +3032,11 @@ impl FingerprintService {
             );
         }
 
-        sanitize_for_browser(config, None)
+        if exe_path.is_some() {
+            sanitize_for_browser_with_engine(config, ENGINE_CAMOUCAT, exe_path)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn info(&self) -> Result<Value> {
@@ -2516,9 +3141,17 @@ impl FingerprintService {
             .build()
             .context("Failed to initialize HTTP client")?;
 
-        let listing_resp = client
+        let mut listing_req = client
             .get(SOURCE_URL)
-            .header("Accept", "application/vnd.github+json")
+            .header("Accept", "application/vnd.github+json");
+        if SOURCE_URL.starts_with("https://api.github.com/") {
+            if let Ok(token) = std::env::var("GITHUB_TOKEN") {
+                if !token.trim().is_empty() {
+                    listing_req = listing_req.bearer_auth(token.trim());
+                }
+            }
+        }
+        let listing_resp = listing_req
             .send()
             .context("Failed to fetch official fingerprint dataset listing")?
             .error_for_status()
@@ -2675,6 +3308,7 @@ impl FingerprintService {
             staged.push((name.to_owned(), raw));
         }
 
+        files_meta.sort_by(|a, b| string(a, "name").cmp(string(b, "name")));
         let concat_shas: String = files_meta
             .iter()
             .map(|f| string(f, "git_sha"))
@@ -2713,6 +3347,17 @@ impl FingerprintService {
         reject_link(&final_meta)?;
         fs::write(&temp_meta, serde_json::to_vec_pretty(&metadata)?)?;
         fs::rename(&temp_meta, &final_meta)?;
+
+        // Garbage-collect obsolete snapshot directories after metadata commit
+        if let Ok(entries) = fs::read_dir(&self.root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if p.is_dir() && name != snapshot && reject_link(&p).is_ok() {
+                    let _ = fs::remove_dir_all(&p);
+                }
+            }
+        }
 
         let _ = self.store.log(
             "INFO",
@@ -2803,7 +3448,8 @@ mod tests {
                 assert!(!map["fonts"].as_array().unwrap().is_empty());
                 assert_eq!(map["voices:blockIfNotDefined"], json!(true));
                 assert_eq!(map["mediaDevices:enabled"], json!(true));
-                assert!(map["audio:seed"].as_u64().unwrap() >= 1);
+                assert!(!map.contains_key("audio:seed"));
+                assert_ne!(identity_seed_from_config(map), 0);
                 assert_eq!(string(&fp, "webrtc:ipv4"), "198.51.100.42");
 
                 let violations = validate_coherence(map, os_short);
@@ -2829,7 +3475,7 @@ mod tests {
             }
         });
         let mut fp = service.generate(&profile).unwrap();
-        let orig_seed = fp["audio:seed"].clone();
+        let orig_seed = identity_seed_from_config(fp.as_object().unwrap());
         let orig_fonts = fp["fonts"].clone();
         let orig_renderer = fp["webGl:renderer"].clone();
         let orig_media = fp["mediaDevices:microphoneLabels"].clone();
@@ -2838,7 +3484,7 @@ mod tests {
         service.retarget_version(&mut fp, 156).unwrap();
         assert!(string(&fp, "navigator.userAgent").contains("Firefox/156.0"));
         assert!(string(&fp, "navigator.userAgent").contains("rv:156.0"));
-        assert_eq!(fp["audio:seed"], orig_seed);
+        assert_eq!(identity_seed_from_config(fp.as_object().unwrap()), orig_seed);
         assert_eq!(fp["fonts"], orig_fonts);
         assert_eq!(fp["webGl:renderer"], orig_renderer);
         assert_eq!(fp["mediaDevices:microphoneLabels"], orig_media);
@@ -2861,7 +3507,7 @@ mod tests {
         assert_eq!(string(&fp, "timezone"), "Europe/Paris");
         assert_eq!(string(&fp, "webrtc:ipv6"), "2001:db8::1");
         assert!(fp.get("webrtc:ipv4").is_none());
-        assert_eq!(fp["audio:seed"], orig_seed);
+        assert_eq!(identity_seed_from_config(fp.as_object().unwrap()), orig_seed);
         assert_eq!(fp["fonts"], orig_fonts);
         assert_eq!(fp["webGl:renderer"], orig_renderer);
         let fr_voices = fp["voices"].as_array().unwrap();
@@ -2977,7 +3623,7 @@ mod tests {
             "name": "fingerprint-presets-v150.json",
             "size": valid_payload.len(),
             "sha": valid_sha,
-            "download_url": "https://raw.githubusercontent.com/daijro/camoufox/main/python/src/camoufox/fingerprint-presets-v150.json"
+            "download_url": "https://raw.githubusercontent.com/CamouBrowser/camoucore/main/python/camoucat/src/fingerprint-presets-v150.json"
         });
 
         let committed = service
@@ -2991,7 +3637,7 @@ mod tests {
             "name": "fingerprint-presets-v150.json",
             "size": valid_payload.len(),
             "sha": "0000000000000000000000000000000000000000",
-            "download_url": "https://raw.githubusercontent.com/daijro/camoufox/main/python/src/camoufox/fingerprint-presets-v150.json"
+            "download_url": "https://raw.githubusercontent.com/CamouBrowser/camoucore/main/python/camoucat/src/fingerprint-presets-v150.json"
         });
         assert!(service
             .stage_and_commit_entries(&[&bad_hash_entry], SOURCE_URL, |_| Ok(valid_payload.clone()))
@@ -3415,5 +4061,99 @@ mod tests {
         assert_eq!(parse_screen_resolution(""), None);
         assert_eq!(parse_screen_resolution("invalid"), None);
         assert_eq!(parse_screen_resolution("0x1080"), None);
+    }
+
+    #[test]
+    fn generates_coherent_camouwolf_identities_across_os() {
+        let (_dir, _store, service) = test_service();
+        for (os, expected_plat, ch_plat) in [
+            ("windows", "Win32", "Windows"),
+            ("macos", "MacIntel", "macOS"),
+            ("linux", "Linux x86_64", "Linux"),
+        ] {
+            let profile = json!({
+                "name": format!("Wolf-{os}"),
+                "engine": "camouwolf",
+                "os": os,
+                "browser_version": "camouwolf-v135.0.7049.115",
+                "location": {
+                    "locale": "en-US",
+                    "timezone": "America/New_York",
+                    "country": "US",
+                    "ip": "198.51.100.77"
+                }
+            });
+            let fp = service.generate(&profile).unwrap();
+            validate_config_for_engine(&fp, ENGINE_CAMOUWOLF, None).unwrap();
+
+            let map = fp.as_object().unwrap();
+            assert_eq!(string(&fp, "navigator.platform"), expected_plat);
+            assert!(string(&fp, "navigator.userAgent").contains("Chrome/135.0.0.0"));
+            assert_eq!(string(&fp, "userAgentData.platform"), ch_plat);
+            assert_eq!(string(&fp, "userAgentData.uaFullVersion"), "135.0.7049.115");
+            assert_eq!(string(&fp, "locale:intl"), "en-US");
+            assert!(map["navigator.languages"]
+                .as_array()
+                .is_some_and(|a| a.first().and_then(Value::as_str) == Some("en-US")));
+
+            let token = string(&fp, "canvas:farblingToken");
+            assert_eq!(token.len(), 32);
+            assert!(token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+
+            for forbidden in ["navigator.oscpu", "headers.User-Agent", "audio:seed"] {
+                assert!(!map.contains_key(forbidden), "unexpected Firefox key: {forbidden}");
+            }
+            assert_eq!(string(&fp, "webrtc:ipv4"), "198.51.100.77");
+        }
+    }
+
+    #[test]
+    fn retarget_and_apply_location_for_camouwolf_preserves_stable_identity() {
+        let (_dir, _store, service) = test_service();
+        let profile = json!({
+            "name": "StableWolf",
+            "engine": "camouwolf",
+            "os": "windows",
+            "browser_version": "camouwolf-v134.0.6998.10",
+            "location": {
+                "locale": "en-US",
+                "timezone": "America/Chicago",
+                "country": "US"
+            }
+        });
+        let mut fp = service.generate(&profile).unwrap();
+        let orig_token = fp["canvas:farblingToken"].clone();
+        let orig_gpu = fp["webGl:renderer"].clone();
+
+        service
+            .retarget_version_for_engine(&mut fp, 136, Some("136.0.7103.50"), ENGINE_CAMOUWOLF, None)
+            .unwrap();
+        assert!(string(&fp, "navigator.userAgent").contains("Chrome/136.0.0.0"));
+        assert_eq!(string(&fp, "userAgentData.uaFullVersion"), "136.0.7103.50");
+        assert_eq!(fp["canvas:farblingToken"], orig_token);
+        assert_eq!(fp["webGl:renderer"], orig_gpu);
+
+        service
+            .apply_location_for_engine(
+                &mut fp,
+                &json!({
+                    "locale": "vi-VN",
+                    "timezone": "Asia/Ho_Chi_Minh",
+                    "country": "VN",
+                    "ip": "203.0.113.5"
+                }),
+                ENGINE_CAMOUWOLF,
+                None,
+            )
+            .unwrap();
+        assert_eq!(string(&fp, "timezone"), "Asia/Ho_Chi_Minh");
+        assert_eq!(string(&fp, "locale:intl"), "vi-VN");
+        assert_eq!(
+            fp["navigator.languages"],
+            json!(["vi-VN", "vi", "fr-FR", "fr", "en-US", "en"])
+        );
+        assert_eq!(string(&fp, "webrtc:ipv4"), "203.0.113.5");
+        assert_eq!(fp["canvas:farblingToken"], orig_token);
+        assert_eq!(fp["webGl:renderer"], orig_gpu);
     }
 }

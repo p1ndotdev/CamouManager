@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::{
+    engine::{clean_display_path, engine_of},
     files::{extract_zip, reject_link},
     runtime::Runtime,
     store::{new_id, safe_component, string, utcnow, Store},
@@ -105,7 +106,16 @@ fn cleanup_legacy_residues_in_dir(dir: &Path) -> Result<()> {
     }
     Ok(())
 }
-const LOCK_FILES: &[&str] = &["parent.lock", "lock", ".parentlock", ".startup-incomplete"];
+const LOCK_FILES: &[&str] = &[
+    "parent.lock",
+    "lock",
+    ".parentlock",
+    ".startup-incomplete",
+    "SingletonLock",
+    "SingletonCookie",
+    "SingletonSocket",
+    "lockfile",
+];
 const SKIP_BROWSER_DIRS: &[&str] = &[
     "cache2",
     "startupCache",
@@ -121,7 +131,48 @@ const SKIP_BROWSER_DIRS: &[&str] = &[
     "thumbnails",
     "safebrowsing",
     "bookmarkbackups",
+    "Cache",
+    "Code Cache",
+    "GPUCache",
+    "GrShaderCache",
+    "GraphiteDawnCache",
+    "ShaderCache",
+    "DawnGraphiteCache",
+    "DawnWebGPUCache",
+    "Crashpad",
+    "BrowserMetrics",
+    "component_crx_cache",
 ];
+
+fn is_skipped_nested_browser_dir(rel_posix: &str, name: &str) -> bool {
+    if (name == "cache" || name == "temporary")
+        && (rel_posix.starts_with("storage/default/") || rel_posix == "storage/temporary")
+    {
+        return true;
+    }
+    let Some((first, rest)) = rel_posix.split_once('/') else {
+        return false;
+    };
+    let is_chrome_profile_dir = first == "Default"
+        || first == "Guest Profile"
+        || first == "System Profile"
+        || first.starts_with("Profile ");
+    if !is_chrome_profile_dir {
+        return false;
+    }
+    matches!(
+        rest,
+        "Cache"
+            | "Code Cache"
+            | "GPUCache"
+            | "GrShaderCache"
+            | "GraphiteDawnCache"
+            | "ShaderCache"
+            | "DawnGraphiteCache"
+            | "DawnWebGPUCache"
+            | "Service Worker/CacheStorage"
+    )
+}
 
 fn derive_key(password: &str, salt: &[u8]) -> Result<[u8; 32]> {
     let params = scrypt::Params::new(SCRYPT_LOG_N, SCRYPT_R, SCRYPT_P, SCRYPT_KEY_LEN)
@@ -209,6 +260,19 @@ fn stream_encrypt<R: Read, W: Write>(reader: R, writer: W, password: &str) -> Re
     Ok(())
 }
 
+fn read_up_to_4<R: Read>(reader: &mut R) -> Result<(usize, [u8; 4])> {
+    let mut buf = [0u8; 4];
+    let mut filled = 0usize;
+    while filled < 4 {
+        let n = reader.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok((filled, buf))
+}
+
 fn stream_decrypt<R: Read, W: Write>(
     reader: R,
     writer: W,
@@ -263,9 +327,9 @@ fn stream_decrypt<R: Read, W: Write>(
 
     let mut total_decrypted: u64 = 0;
     loop {
-        let mut next_len_buf = [0u8; 4];
-        match reader.read_exact(&mut next_len_buf) {
-            Ok(()) => {
+        let (n_bytes, next_len_buf) = read_up_to_4(&mut reader)?;
+        match n_bytes {
+            4 => {
                 let pt = decryptor
                     .decrypt_next(Payload {
                         msg: &current_ct,
@@ -288,11 +352,14 @@ fn stream_decrypt<R: Read, W: Write>(
                 if current_ct.len() != next_len {
                     current_ct.resize(next_len, 0);
                 }
-                reader
-                    .read_exact(&mut current_ct)
-                    .context("Corrupted backup archive: file truncated")?;
+                if let Err(e) = reader.read_exact(&mut current_ct) {
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                        bail!("Corrupted backup archive: file truncated");
+                    }
+                    return Err(e.into());
+                }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            0 => {
                 let pt = decryptor
                     .decrypt_last(Payload {
                         msg: &current_ct,
@@ -309,7 +376,7 @@ fn stream_decrypt<R: Read, W: Write>(
                 writer.write_all(&pt)?;
                 break;
             }
-            Err(e) => return Err(e.into()),
+            _ => bail!("Corrupted backup archive: trailing bytes"),
         }
     }
     writer.flush()?;
@@ -519,7 +586,7 @@ impl Backups {
         if !last_at_str.is_empty() {
             if let Ok(last_dt) = chrono::DateTime::parse_from_rfc3339(last_at_str) {
                 let elapsed_secs = (now - last_dt.with_timezone(&chrono::Utc)).num_seconds();
-                if elapsed_secs < interval * 3600 {
+                if elapsed_secs < interval.saturating_mul(3600) {
                     return Ok(false);
                 }
             }
@@ -542,7 +609,8 @@ impl Backups {
                 let retention = settings
                     .get("backup_retention")
                     .and_then(Value::as_i64)
-                    .unwrap_or(5) as usize;
+                    .unwrap_or(5)
+                    .max(0) as usize;
                 self.apply_retention(retention)?;
                 Ok(true)
             }
@@ -589,6 +657,7 @@ impl Backups {
         if retention_count == 0 {
             return Ok(());
         }
+        let _operation = self.store.operation.lock();
 
         let backups_dir = &self.store.backups_dir;
         let scheduled_names = load_scheduled_files(&self.store);
@@ -658,18 +727,27 @@ impl Backups {
 
         match destination {
             None => {
+                reject_link(&self.store.backups_dir)?;
                 fs::create_dir_all(&self.store.backups_dir)?;
+                reject_link(&self.store.backups_dir)?;
                 Ok(self.store.backups_dir.join(default_name))
             }
             Some(dest) => {
                 let dest_str = dest.to_string_lossy();
                 if dest.is_dir() || dest_str.ends_with('/') || dest_str.ends_with('\\') {
+                    reject_link(dest)?;
                     fs::create_dir_all(dest)?;
+                    reject_link(dest)?;
                     Ok(dest.join(default_name))
                 } else {
                     if let Some(parent) = dest.parent() {
-                        fs::create_dir_all(parent)?;
+                        if !parent.as_os_str().is_empty() {
+                            reject_link(parent)?;
+                            fs::create_dir_all(parent)?;
+                            reject_link(parent)?;
+                        }
                     }
+                    reject_link(dest)?;
                     Ok(dest.to_path_buf())
                 }
             }
@@ -710,12 +788,10 @@ impl Backups {
                     if dir == root && SKIP_BROWSER_DIRS.contains(&name) {
                         continue;
                     }
-                    if name == "cache" || name == "temporary" {
-                        if let Ok(rel) = path.strip_prefix(root) {
-                            let rel_s = rel.to_string_lossy().replace('\\', "/");
-                            if rel_s.starts_with("storage/default/") || rel_s == "storage/temporary" {
-                                continue;
-                            }
+                    if let Ok(rel) = path.strip_prefix(root) {
+                        let rel_s = rel.to_string_lossy().replace('\\', "/");
+                        if is_skipped_nested_browser_dir(&rel_s, name) {
+                            continue;
                         }
                     }
                 }
@@ -870,6 +946,7 @@ impl Backups {
             clean_profiles_meta.push(json!({
                 "id": pid,
                 "name": string(&clean_prof, "name"),
+                "engine": engine_of(&clean_prof),
                 "browser_version": string(&clean_prof, "browser_version"),
                 "proxy_id": string(&clean_prof, "proxy_id"),
                 "addons_count": addons_count,
@@ -969,7 +1046,7 @@ impl Backups {
             "versions": versions_dict,
             "compatibility": {
                 "os": "windows",
-                "notes": "Cross-PC portable backup. Firefox databases (places, cookies, storage) and addons are portable across systems. Binaries are not included; target PC must have matching Camoufox browser version installed in the Versions tab.",
+                "notes": "Cross-PC portable backup. Browser profile databases (Firefox Places/cookies for Camoucat; Chromium user data/bookmarks for Camouwolf) and addons are portable across systems. Browser binaries are not included; target PC must have matching Camoucat/Camouwolf browser version installed in Settings -> Versions.",
             },
             "files": files_manifest,
         });
@@ -1026,9 +1103,17 @@ impl Backups {
 
         let _operation = self.store.operation.lock();
 
-        let mut profiles_to_backup = Vec::with_capacity(ids.len());
+        let mut seen_ids = HashSet::with_capacity(ids.len());
+        let mut unique_ids = Vec::with_capacity(ids.len());
         for pid in ids {
             safe_component(pid)?;
+            if seen_ids.insert(pid.as_str()) {
+                unique_ids.push(pid);
+            }
+        }
+
+        let mut profiles_to_backup = Vec::with_capacity(unique_ids.len());
+        for pid in &unique_ids {
             let prof = self
                 .store
                 .get("profiles", pid)?
@@ -1082,8 +1167,11 @@ impl Backups {
         }
 
         if let Some(p) = target_path.parent() {
-            fs::create_dir_all(p)?;
-            reject_link(p)?;
+            if !p.as_os_str().is_empty() {
+                reject_link(p)?;
+                fs::create_dir_all(p)?;
+                reject_link(p)?;
+            }
         }
 
         let temp_dest_path = target_path.with_file_name(format!(
@@ -1096,6 +1184,7 @@ impl Backups {
             "active": true,
             "current": 0,
             "total": profiles_to_backup.len(),
+            "percent": 0,
             "profile_name": "",
             "phase": "packing",
         });
@@ -1120,6 +1209,7 @@ impl Backups {
                     "active": true,
                     "current": profiles_to_backup.len(),
                     "total": profiles_to_backup.len(),
+                    "percent": 99,
                     "profile_name": "",
                     "phase": "encrypting",
                 });
@@ -1146,6 +1236,7 @@ impl Backups {
                 bail!("Archive exceeds total maximum uncompressed size limit");
             }
 
+            reject_link(&target_path)?;
             fs::rename(&temp_dest_path, &target_path)?;
 
             if is_scheduled {
@@ -1163,7 +1254,7 @@ impl Backups {
                     } else {
                         "encrypted"
                     },
-                    ids.len(),
+                    unique_ids.len(),
                     target_path.file_name().unwrap_or_default().to_string_lossy()
                 ),
                 "",
@@ -1176,6 +1267,7 @@ impl Backups {
             "active": false,
             "current": 0,
             "total": 0,
+            "percent": 0,
             "profile_name": "",
             "phase": "",
         });
@@ -1601,8 +1693,19 @@ impl Backups {
             .pointer("/compatibility/notes")
             .and_then(Value::as_str)
             .unwrap_or(
-                "Firefox databases are portable across PCs. Target system requires matching Camoufox executable.",
+                "Browser profile databases and addons are portable across PCs. Target system requires matching Camoucat or Camouwolf executable.",
             );
+
+        let normalized_profiles: Vec<Value> = manifest_profiles
+            .into_iter()
+            .map(|mut prof| {
+                if let Some(obj) = prof.as_object_mut() {
+                    let eng = engine_of(&Value::Object(obj.clone())).to_owned();
+                    obj.entry("engine".to_owned()).or_insert(Value::String(eng));
+                }
+                prof
+            })
+            .collect();
 
         let total_uncompressed: u64 = manifest_files
             .values()
@@ -1618,13 +1721,13 @@ impl Backups {
         })).collect::<Vec<_>>();
 
         Ok(json!({
-            "path": path.to_string_lossy(),
+            "path": clean_display_path(path),
             "schema_version": manifest.get("schema_version").and_then(Value::as_i64).unwrap_or(1),
             "created_at": string(manifest, "created_at"),
             "is_encrypted": verified.is_encrypted,
             "is_scheduled": manifest.get("is_scheduled").and_then(Value::as_bool).unwrap_or(false),
-            "profiles_count": manifest_profiles.len(),
-            "profiles": manifest_profiles,
+            "profiles_count": normalized_profiles.len(),
+            "profiles": normalized_profiles,
             "proxies": redacted_proxies,
             "versions": manifest_versions,
             "missing_versions": missing_versions,
@@ -1774,7 +1877,8 @@ impl Backups {
             }
 
 
-            let mut batch = Vec::new();
+            let proxy_count = staged_proxies.len();
+            let mut batch = Vec::with_capacity(proxy_count + staged_profiles.len());
             for px in staged_proxies {
                 batch.push(("proxies", px));
             }
@@ -1784,10 +1888,7 @@ impl Backups {
 
             let saved_batch = self.store.put_batch(batch)?;
 
-            let restored_profiles: Vec<Value> = saved_batch
-                .into_iter()
-                .filter(|r| r.get("server").is_none())
-                .collect();
+            let restored_profiles: Vec<Value> = saved_batch.into_iter().skip(proxy_count).collect();
 
             for p in &restored_profiles {
                 let id = string(p, "id");
@@ -1867,9 +1968,10 @@ impl Backups {
 
             let is_sched = scheduled_names.contains(&filename);
 
+            let display_path = clean_display_path(&f);
             if &head == MAGIC {
                 results.push(json!({
-                    "path": f.to_string_lossy(),
+                    "path": display_path,
                     "filename": filename,
                     "size": size,
                     "size_mb": (size as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0,
@@ -1923,7 +2025,7 @@ impl Backups {
                 }
 
                 results.push(json!({
-                    "path": f.to_string_lossy(),
+                    "path": display_path,
                     "filename": filename,
                     "size": size,
                     "size_mb": (size as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0,
@@ -1954,7 +2056,7 @@ impl Backups {
         reject_link(&target_path)?;
         reject_link(&backups_dir)?;
 
-        if !target_path.starts_with(&backups_dir) || target_path == backups_dir {
+        if target_path.parent() != Some(backups_dir.as_path()) {
             bail!("Cannot delete files outside managed backup directory");
         }
 
@@ -1962,19 +2064,30 @@ impl Backups {
             bail!("Backup target must be a file");
         }
 
-        let current_backups = self.list()?;
-        let in_list = current_backups.iter().any(|b| {
-            let p_str = string(b, "path");
-            Path::new(p_str)
-                .canonicalize()
-                .map_or(false, |c| c == target_path)
-        });
-        if !in_list {
+        let file_name = target_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if file_name.is_empty()
+            || file_name.starts_with('.')
+            || file_name.ends_with(".part")
+            || file_name.ends_with(".tmp")
+        {
             bail!(
                 "Backup file '{}' is not in managed backups list",
                 target_path.display()
             );
         }
+
+        let mut head = [0u8; 8];
+        let mut fp = File::open(&target_path)?;
+        if fp.read_exact(&mut head).is_err() || (&head != MAGIC && !head.starts_with(b"PK")) {
+            bail!(
+                "Backup file '{}' is not a recognized managed backup archive",
+                target_path.display()
+            );
+        }
+        drop(fp);
 
         fs::remove_file(&target_path)?;
 
@@ -2963,5 +3076,104 @@ mod tests {
         assert!(!restored_bdir.join("startupCache").exists());
         assert!(!restored_bdir.join("gmp-widevinecdm").exists());
         assert!(!restored_bdir.join("storage/default/https+++example.com/cache").exists());
+    }
+
+    #[test]
+    fn test_stream_decrypt_rejects_trailing_garbage_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain_path = dir.path().join("plain.bin");
+        let enc_path = dir.path().join("enc.bin");
+        fs::write(&plain_path, vec![0x42u8; 4096]).unwrap();
+        stream_encrypt(File::open(&plain_path).unwrap(), File::create(&enc_path).unwrap(), "pw").unwrap();
+        let base = fs::read(&enc_path).unwrap();
+
+        for tail_len in [1usize, 2, 3] {
+            let mut corrupted = base.clone();
+            corrupted.extend(std::iter::repeat(0xAAu8).take(tail_len));
+            let err = stream_decrypt(corrupted.as_slice(), std::io::sink(), "pw", MAX_TOTAL_UNCOMPRESSED)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("trailing bytes"),
+                "expected trailing bytes error for +{tail_len} bytes, got: {err}"
+            );
+        }
+        let mut plus5 = base;
+        plus5.extend([0xAAu8; 5]);
+        assert!(stream_decrypt(plus5.as_slice(), std::io::sink(), "pw", MAX_TOTAL_UNCOMPRESSED).is_err());
+    }
+
+    #[test]
+    fn test_camouwolf_backup_inspect_restore_skips_chromium_caches_and_locks() {
+        let root = tempfile::tempdir().unwrap();
+        let source = crate::backend::Backend::open(root.path().join("source")).unwrap();
+        let profile = source.profiles.create(json!({
+            "name": "WolfBackup",
+            "engine": "camouwolf",
+            "os": "windows",
+            "proxy_id": "",
+            "location": {"locked": true},
+            "fingerprint_meta": {"use_preset": false}
+        })).unwrap();
+        let id = string(&profile, "id").to_owned();
+        let bdir = source.store.profile_dir(&id).unwrap().join("browser");
+        fs::create_dir_all(bdir.join("Default/Cache/Cache_Data")).unwrap();
+        fs::write(bdir.join("Default/Cache/Cache_Data/f_0001"), b"http-cache").unwrap();
+        fs::create_dir_all(bdir.join("Default/Code Cache/js")).unwrap();
+        fs::write(bdir.join("Default/Code Cache/js/idx"), b"v8-cache").unwrap();
+        fs::create_dir_all(bdir.join("Default/GPUCache")).unwrap();
+        fs::write(bdir.join("Default/GPUCache/data_0"), b"gpu-cache").unwrap();
+        fs::create_dir_all(bdir.join("GrShaderCache")).unwrap();
+        fs::write(bdir.join("GrShaderCache/shader"), b"shader").unwrap();
+        fs::write(bdir.join("SingletonLock"), b"lock").unwrap();
+        fs::write(bdir.join("SingletonCookie"), b"cookie").unwrap();
+        fs::write(bdir.join("SingletonSocket"), b"sock").unwrap();
+        fs::write(bdir.join("lockfile"), b"lock").unwrap();
+        fs::write(bdir.join("Default/Cookies"), b"wolf-cookies").unwrap();
+        fs::write(bdir.join("Default/Preferences"), b"{}").unwrap();
+
+        let archive = source.backups.create(&[id.clone()], Some(&root.path().join("wolf.camoubak")), "").unwrap();
+        let info = source.backups.inspect(&archive, "").unwrap();
+        assert_eq!(info["profiles"][0]["engine"], "camouwolf");
+
+        let target = crate::backend::Backend::open(root.path().join("target")).unwrap();
+        let restored = target.backups.restore(&archive, "").unwrap();
+        assert_eq!(restored[0]["engine"], "camouwolf");
+        assert_eq!(restored[0]["fingerprint"], profile["fingerprint"]);
+        let rbdir = target.store.profile_dir(string(&restored[0], "id")).unwrap().join("browser");
+        assert_eq!(fs::read(rbdir.join("Default/Cookies")).unwrap(), b"wolf-cookies");
+        assert_eq!(fs::read(rbdir.join("Default/Preferences")).unwrap(), b"{}");
+        assert!(!rbdir.join("Default/Cache").exists());
+        assert!(!rbdir.join("Default/Code Cache").exists());
+        assert!(!rbdir.join("Default/GPUCache").exists());
+        assert!(!rbdir.join("GrShaderCache").exists());
+        for lock in ["SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile"] {
+            assert!(!rbdir.join(lock).exists(), "unexpected lock restored: {lock}");
+        }
+    }
+
+    #[test]
+    fn test_backup_create_dedupes_ids_and_delete_validates_directly() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = crate::backend::Backend::open(root.path().join("store")).unwrap();
+        let prof = backend.profiles.create(json!({
+            "name": "Dedupe",
+            "os": "windows",
+            "proxy_id": "",
+            "location": {"locked": true}
+        })).unwrap();
+        let id = string(&prof, "id").to_owned();
+
+        let archive = backend.backups.create(&[id.clone(), id.clone()], None, "").unwrap();
+        let info = backend.backups.inspect(&archive, "").unwrap();
+        assert_eq!(info["profiles_count"], 1);
+
+        let fake_file = backend.store.backups_dir.join("not_a_backup.txt");
+        fs::write(&fake_file, b"plain text").unwrap();
+        assert!(backend.backups.delete(&fake_file).is_err());
+        assert!(fake_file.exists());
+
+        backend.backups.delete(&archive).unwrap();
+        assert!(!archive.exists());
     }
 }

@@ -48,6 +48,9 @@ jobs:
           rustup default stable
           if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain selection failed.' }
 
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml -- --skip smoke
+
       - name: Build installer and portable
         run: ./tools/build.ps1
 

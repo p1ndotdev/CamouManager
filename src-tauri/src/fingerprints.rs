@@ -2634,6 +2634,15 @@ impl FingerprintService {
         }
         let renderer = config.get("webGl:renderer").and_then(Value::as_str).unwrap_or("");
         let is_apple_silicon = os_short == "mac" && renderer.contains("Apple M");
+        let renderer_lower = renderer.to_ascii_lowercase();
+        let cpu_identity = if is_apple_silicon {
+            "arm64"
+        } else if renderer_lower.contains("amd") || renderer_lower.contains("radeon") {
+            "amd"
+        } else {
+            "intel"
+        };
+        config.insert("cpu:identity".into(), json!(cpu_identity));
         if is_apple_silicon && !APPLE_SILICON_CORES.contains(&hc) {
             hc = APPLE_SILICON_CORES
                 .iter()

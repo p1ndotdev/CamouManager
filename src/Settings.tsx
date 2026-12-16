@@ -1137,7 +1137,7 @@ export default function Settings({
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
                 <div>
                   <h2 className="cm-card-title" style={{ margin: '0 0 6px 0' }}>
-                    {t('Dữ liệu Fingerprint mẫu (Presets Dataset)', 'Fingerprint Presets Dataset')}
+                    {t('Dữ liệu Fingerprint mẫu Camoucat (Presets Dataset)', 'Camoucat Fingerprint Presets Dataset')}
                   </h2>
                   <div style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
                     {totalPresets > 0
@@ -1194,7 +1194,17 @@ export default function Settings({
                 <div style={{ marginTop: '12px' }}>
                   <Field
                     label={t('Engine trình duyệt mặc định', 'Default Browser Engine')}
-                    hint={t('Engine mặc định được chọn sẵn khi tạo hồ sơ trình duyệt mới.', 'Default engine selected when creating new browser profiles.')}
+                    hint={
+                      defaultEngine === 'camouwolf'
+                        ? t(
+                            'Engine mặc định được chọn sẵn khi tạo hồ sơ mới. Lưu ý: Camouwolf trên Windows hiện chỉ hỗ trợ hồ sơ Windows.',
+                            'Default engine selected when creating new profiles. Note: Camouwolf on Windows currently supports Windows profiles only.'
+                          )
+                        : t(
+                            'Engine mặc định được chọn sẵn khi tạo hồ sơ trình duyệt mới.',
+                            'Default engine selected when creating new browser profiles.'
+                          )
+                    }
                   >
                     <select
                       className="cm-select"
@@ -1287,7 +1297,10 @@ export default function Settings({
                 <div style={{ marginTop: '12px' }}>
                   <Field
                     label={t('Công cụ tìm kiếm mặc định', 'Default Search Engine')}
-                    hint={t('Công cụ tìm kiếm mặc định được gán cho profile mới.', 'Default search engine assigned to new profiles.')}
+                    hint={t(
+                      'Công cụ tìm kiếm mặc định được gán cho profile mới (áp dụng cho Camoucat).',
+                      'Default search engine assigned to new profiles (applies to Camoucat).'
+                    )}
                   >
                     <select
                       className="cm-select"

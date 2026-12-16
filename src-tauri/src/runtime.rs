@@ -184,6 +184,25 @@ fn chunk_env_vars(prefix: &str, data: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Strip launcher-carried keys (passed as Chromium CLI switches rather than
+/// `CAMOU_CONFIG_*`) and platform-incompatible launch overrides before
+/// serializing the Camouwolf environment config.
+pub fn prepare_camouwolf_env_config(config_map: &mut Map<String, Value>) {
+    for key in CAMOUWOLF_LAUNCHER_CARRIED_KEYS {
+        config_map.remove(*key);
+    }
+    #[cfg(windows)]
+    {
+        // Upstream Camouwolf v158 on Windows reads `window.devicePixelRatio` in
+        // the browser process (0025-device-scale-factor), whereas Chromium's
+        // Windows renderer sandbox strips `CAMOU_CONFIG_*` from renderer
+        // processes. Forcing a synthetic DPR without renderer-side `screen.*`
+        // overrides causes broken screen geometry (`screen.width < availWidth`)
+        // and distorted UI zoom; omit DPR on Windows so Chromium uses host DPI.
+        config_map.remove("window.devicePixelRatio");
+    }
+}
+
 /// Encode `CAMOU_CONFIG_1..N` environment variable chunks from a Camoufox config map.
 pub fn encode_camou_config_env(config: &Map<String, Value>) -> Result<Vec<(String, String)>> {
     let serialized = to_ascii_json(&Value::Object(config.clone()))?;
@@ -1363,12 +1382,83 @@ pub fn prepare_chromium_bookmarks(browser_dir: &Path, bookmarks: &[Value]) -> Re
     Ok(())
 }
 
+/// Ensure the Camouwolf installation directory grants Read & Execute (`RX`) to
+/// Windows AppContainer SIDs (`ALL APPLICATION PACKAGES` and `ALL RESTRICTED
+/// APPLICATION PACKAGES`).
+///
+/// Chromium's Windows AppContainer sandbox (`sandbox_win.cc`) fails with
+/// `ERROR_ACCESS_DENIED (0x5)` and crashes the Network Service when the browser
+/// executable lives under `%LOCALAPPDATA%`, which does not inherit AppContainer
+/// `RX` permissions by default. Scope is strictly the browser binary directory
+/// under `versions/`, never user profile or database directories.
+pub fn ensure_camouwolf_sandbox_permissions(executable_path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        let exe_dir = executable_path.parent().ok_or_else(|| {
+            anyhow!(
+                "Cannot resolve Camouwolf directory for '{}'",
+                executable_path.display()
+            )
+        })?;
+        reject_link(exe_dir)?;
+        if !exe_dir.is_dir() {
+            bail!(
+                "Camouwolf executable directory '{}' does not exist",
+                exe_dir.display()
+            );
+        }
+
+        let icacls = std::env::var_os("SystemRoot")
+            .map(|sr| PathBuf::from(sr).join("System32").join("icacls.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("icacls.exe"));
+
+        let dir_arg = browser_path_string(exe_dir);
+        let output = Command::new(&icacls)
+            .arg(&dir_arg)
+            .arg("/grant")
+            .arg("*S-1-15-2-1:(OI)(CI)RX")
+            .arg("/grant")
+            .arg("*S-1-15-2-2:(OI)(CI)RX")
+            .arg("/Q")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .output()
+            .with_context(|| {
+                format!(
+                    "Failed to run '{}' for Camouwolf directory '{}'",
+                    icacls.display(),
+                    dir_arg
+                )
+            })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            bail!(
+                "icacls failed (code {:?}) for '{}': {}",
+                output.status.code(),
+                dir_arg,
+                detail
+            );
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = executable_path;
+        Ok(())
+    }
+}
+
 pub fn prepare_chromium_preferences(browser_dir: &Path, has_bookmarks: bool) -> Result<()> {
     use std::io::{Read as _, Write as _};
 
-    if !has_bookmarks {
-        return Ok(());
-    }
     reject_link(browser_dir)?;
     let default_dir = browser_dir.join("Default");
     reject_link(&default_dir)?;
@@ -1393,14 +1483,27 @@ pub fn prepare_chromium_preferences(browser_dir: &Path, has_bookmarks: bool) -> 
         root = json!({});
     }
     let root_obj = root.as_object_mut().expect("preferences object");
-    let bm_bar = root_obj.entry("bookmark_bar").or_insert_with(|| json!({}));
-    if !bm_bar.is_object() {
-        *bm_bar = json!({});
+
+    // Mark prior session clean so Chromium does not pop up a "Restore pages?"
+    // crash-recovery bubble after a managed stop or force kill.
+    let profile_obj = root_obj.entry("profile").or_insert_with(|| json!({}));
+    if !profile_obj.is_object() {
+        *profile_obj = json!({});
     }
-    bm_bar
-        .as_object_mut()
-        .expect("bookmark_bar object")
-        .insert("show_on_all_tabs".into(), json!(true));
+    let profile_map = profile_obj.as_object_mut().expect("profile object");
+    profile_map.insert("exit_type".into(), json!("Normal"));
+    profile_map.insert("exited_cleanly".into(), json!(true));
+
+    if has_bookmarks {
+        let bm_bar = root_obj.entry("bookmark_bar").or_insert_with(|| json!({}));
+        if !bm_bar.is_object() {
+            *bm_bar = json!({});
+        }
+        bm_bar
+            .as_object_mut()
+            .expect("bookmark_bar object")
+            .insert("show_on_all_tabs".into(), json!(true));
+    }
 
     let mut file = tempfile::NamedTempFile::new_in(&default_dir)?;
     file.write_all(serde_json::to_string_pretty(&root)?.as_bytes())?;
@@ -1424,6 +1527,10 @@ pub fn build_camouwolf_launch_args(
     valid_urls: &[String],
     default_startup_url: &str,
 ) -> Vec<String> {
+    // Note: Do NOT pass `--disable-blink-features=AutomationControlled`.
+    // In headed Chromium without `--test-type`, `bad_flags_prompt.cc` shows an
+    // "unsupported command-line flag" infobar banner, and Camouwolf's C++ patches
+    // (0002 / 0017) already return `navigator.webdriver === false` unconditionally.
     let mut args = vec![
         format!("--user-data-dir={}", browser_path_string(browser_dir)),
         "--no-first-run".to_owned(),
@@ -1433,7 +1540,6 @@ pub fn build_camouwolf_launch_args(
         "--disable-domain-reliability".to_owned(),
         "--metrics-recording-only".to_owned(),
         "--disable-breakpad".to_owned(),
-        "--disable-blink-features=AutomationControlled".to_owned(),
         format!("--window-size={win_w},{win_h}"),
         format!("--window-position={win_x},{win_y}"),
     ];
@@ -1452,10 +1558,17 @@ pub fn build_camouwolf_launch_args(
             args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_owned());
         }
     }
+    // Chromium reads only the last `--disable-features=...` switch, so merge all
+    // disabled features into a single flag. Chromium 158 enables HTTPS-First
+    // balanced mode by default, which upgrades `http://` navigations and fails
+    // with `ERR_BLOCKED_BY_CLIENT` when HTTPS does not connect.
+    let mut disabled_features: Vec<&str> = vec!["HttpsFirstBalancedModeAutoEnable"];
     if !addon_paths.is_empty() {
         args.push(format!("--load-extension={}", addon_paths.join(",")));
-        args.push("--disable-features=DisableLoadExtensionCommandLineSwitch".to_owned());
+        disabled_features.push("DisableLoadExtensionCommandLineSwitch");
     }
+    args.push(format!("--disable-features={}", disabled_features.join(",")));
+
     if valid_urls.is_empty() {
         args.push(default_startup_url.to_owned());
     } else {
@@ -1934,14 +2047,28 @@ fn append_stderr_line(guard: &mut String, trimmed: &str) {
     guard.push_str(trimmed);
 }
 
+fn is_noteworthy_browser_stderr(line: &str) -> bool {
+    line.contains("CAMOU_CONFIG")
+        || line.contains("sandbox_win.cc")
+        || line.contains("Sandbox cannot access executable")
+        || line.contains("Network service crashed")
+        || line.contains(":ERROR:")
+}
+
 fn spawn_stderr_reader(
     stderr: std::process::ChildStderr,
     tail_clone: Arc<Mutex<String>>,
     debug_endpoint: Option<Arc<Mutex<Option<url::Url>>>>,
+    log_sink: Option<(Arc<Store>, String)>,
 ) {
     std::thread::spawn(move || {
+        use std::collections::HashSet;
+
         let mut reader = BufReader::new(stderr);
         let mut line = String::new();
+        let mut logged_messages: HashSet<String> = HashSet::new();
+        const MAX_LOGGED_ERRORS: usize = 10;
+
         loop {
             line.clear();
             match reader.read_line(&mut line) {
@@ -1954,8 +2081,24 @@ fn spawn_stderr_reader(
                         }
                     }
                     if !trimmed.is_empty() {
-                        let mut guard = tail_clone.lock();
-                        append_stderr_line(&mut guard, trimmed);
+                        {
+                            let mut guard = tail_clone.lock();
+                            append_stderr_line(&mut guard, trimmed);
+                        }
+                        if let Some((store, profile_id)) = &log_sink {
+                            if logged_messages.len() < MAX_LOGGED_ERRORS
+                                && is_noteworthy_browser_stderr(trimmed)
+                            {
+                                let clean = redact(trimmed);
+                                if logged_messages.insert(clean.clone()) {
+                                    let _ = store.log(
+                                        "WARNING",
+                                        &format!("Browser stderr: {clean}"),
+                                        profile_id,
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2329,6 +2472,13 @@ impl Runtime {
             adapt_window_to_host(&mut config_map, host_w, host_h);
 
             if is_camouwolf {
+                if let Err(err) = ensure_camouwolf_sandbox_permissions(&exe_path) {
+                    let msg = format!(
+                        "Could not verify Windows AppContainer permissions for Camouwolf: {err}"
+                    );
+                    let _ = self.store.log("WARNING", &msg, id);
+                    warnings.push(msg);
+                }
                 prepare_chromium_bookmarks(&browser_dir, bookmarks_slice)
                     .context("Chromium bookmarks preparation failed")?;
                 prepare_chromium_preferences(&browser_dir, !clean_bms.is_empty())
@@ -2346,7 +2496,12 @@ impl Runtime {
                             }),
                         );
                     }
-                } else {
+                } else if config_map.contains_key("webrtc:ipv4")
+                    && !config_map.contains_key("webrtc:ipv6")
+                    && !config_map.contains_key("network:ipv4Only")
+                {
+                    // Match upstream camouwolf: only restrict direct launches to IPv4
+                    // when the profile's resolved location is IPv4-only.
                     config_map.insert("network:ipv4Only".into(), Value::Bool(true));
                 }
 
@@ -2416,9 +2571,7 @@ impl Runtime {
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| intl_lang.clone());
 
-                for key in CAMOUWOLF_LAUNCHER_CARRIED_KEYS {
-                    config_map.remove(*key);
-                }
+                prepare_camouwolf_env_config(&mut config_map);
 
                 let config_env = encode_camou_config_env(&config_map)?;
                 let args = build_camouwolf_launch_args(
@@ -2492,7 +2645,12 @@ impl Runtime {
 
                 let stderr_tail = Arc::new(Mutex::new(String::new()));
                 if let Some(stderr) = child.stderr.take() {
-                    spawn_stderr_reader(stderr, Arc::clone(&stderr_tail), None);
+                    spawn_stderr_reader(
+                        stderr,
+                        Arc::clone(&stderr_tail),
+                        None,
+                        Some((Arc::clone(&self.store), id.to_owned())),
+                    );
                 }
 
                 #[cfg(windows)]
@@ -2753,6 +2911,7 @@ impl Runtime {
                     stderr,
                     Arc::clone(&stderr_tail),
                     Some(Arc::clone(&debug_endpoint)),
+                    None,
                 );
             }
 
@@ -4415,9 +4574,36 @@ mod tests {
         assert!(args.contains(&"--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_owned()));
         assert!(args.contains(&"--headless=new".to_owned()));
         assert!(args.contains(&"--load-extension=C:/addons/ext1".to_owned()));
+        assert!(args.contains(
+            &"--disable-features=HttpsFirstBalancedModeAutoEnable,DisableLoadExtensionCommandLineSwitch"
+                .to_owned()
+        ));
+        assert_eq!(
+            args.iter().filter(|a| a.starts_with("--disable-features=")).count(),
+            1
+        );
+        assert!(!args.iter().any(|a| a.contains("disable-blink-features")));
         assert!(args.contains(&"https://duckduckgo.com".to_owned()));
         assert!(!args.contains(&"-profile".to_owned()));
         assert!(!args.contains(&"-url".to_owned()));
+
+        // Without extensions, HttpsFirstBalancedModeAutoEnable is still disabled in a single flag
+        let no_ext_args = build_camouwolf_launch_args(
+            &bdir,
+            1280,
+            800,
+            10,
+            20,
+            "en-US",
+            "en-US,en",
+            false,
+            None,
+            &[],
+            &[],
+            "https://duckduckgo.com",
+        );
+        assert!(no_ext_args.contains(&"--disable-features=HttpsFirstBalancedModeAutoEnable".to_owned()));
+        assert!(!no_ext_args.iter().any(|a| a.contains("disable-blink-features")));
 
         prepare_chromium_bookmarks(
             &bdir,
@@ -4435,12 +4621,80 @@ mod tests {
         );
 
         let prefs_path = bdir.join("Default/Preferences");
-        fs::write(&prefs_path, r#"{"profile":{"name":"Keep"}}"#).unwrap();
+        fs::write(
+            &prefs_path,
+            r#"{"profile":{"name":"Keep","exit_type":"Crashed","exited_cleanly":false}}"#,
+        )
+        .unwrap();
+        prepare_chromium_preferences(&bdir, false).unwrap();
+        let prefs_no_bm: Value =
+            serde_json::from_str(&fs::read_to_string(&prefs_path).unwrap()).unwrap();
+        assert_eq!(prefs_no_bm["profile"]["name"], "Keep");
+        assert_eq!(prefs_no_bm["profile"]["exit_type"], "Normal");
+        assert_eq!(prefs_no_bm["profile"]["exited_cleanly"], true);
+        assert!(prefs_no_bm.get("bookmark_bar").is_none());
+
         prepare_chromium_preferences(&bdir, true).unwrap();
         let prefs: Value =
             serde_json::from_str(&fs::read_to_string(&prefs_path).unwrap()).unwrap();
         assert_eq!(prefs["profile"]["name"], "Keep");
+        assert_eq!(prefs["profile"]["exit_type"], "Normal");
+        assert_eq!(prefs["profile"]["exited_cleanly"], true);
         assert_eq!(prefs["bookmark_bar"]["show_on_all_tabs"], true);
+    }
+
+    #[test]
+    fn test_noteworthy_browser_stderr_filter() {
+        assert!(is_noteworthy_browser_stderr(
+            "[6508:13660:1216/095743.759:ERROR:sandbox\\policy\\win\\sandbox_win.cc:805] Sandbox cannot access executable"
+        ));
+        assert!(is_noteworthy_browser_stderr(
+            "[6508:14556:1216/095743.833:ERROR:content\\browser\\network_service_instance_impl.cc:656] Network service crashed or was terminated"
+        ));
+        assert!(is_noteworthy_browser_stderr(
+            "[1216/095847.044:ERROR:base\\camouwolf_config.cc:85] CAMOU_CONFIG is not a valid JSON object"
+        ));
+        assert!(!is_noteworthy_browser_stderr(
+            "[6508:14556:1216/095743.766:WARNING:chrome\\browser\\signin\\account_consistency_mode_manager.cc:74] Desktop Identity Consistency cannot be enabled"
+        ));
+        assert!(!is_noteworthy_browser_stderr(
+            "[6508:14556:1216/095743.882:WARNING:ui\\aura\\window.cc:1514] StackChildLayerRelativeTo called with unmanaged layer(s)."
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_ensure_camouwolf_sandbox_permissions_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("camouwolf.exe");
+        fs::write(&exe, b"wolf").unwrap();
+
+        ensure_camouwolf_sandbox_permissions(&exe).unwrap();
+        ensure_camouwolf_sandbox_permissions(&exe).unwrap();
+
+        let acl_file = dir.path().join("acl_dump.txt");
+        let out = Command::new("icacls.exe")
+            .arg(browser_path_string(dir.path()))
+            .arg("/save")
+            .arg(browser_path_string(&acl_file))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let raw = fs::read(&acl_file).unwrap();
+        // icacls /save writes UTF-16LE SDDL containing canonical SIDs independent of OS locale
+        let u16s: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let sddl = String::from_utf16_lossy(&u16s);
+        assert!(
+            sddl.contains("AC") || sddl.contains("S-1-15-2-1"),
+            "expected ALL APPLICATION PACKAGES (AC / S-1-15-2-1) in SDDL: {sddl}"
+        );
+        assert!(
+            sddl.contains("S-1-15-2-2"),
+            "expected ALL RESTRICTED APPLICATION PACKAGES (S-1-15-2-2) in SDDL: {sddl}"
+        );
     }
 
     #[test]
@@ -4465,6 +4719,18 @@ mod tests {
         let mut bad_voices = Map::new();
         bad_voices.insert("voices".into(), json!([{"name": "not-string"}]));
         assert!(validate_and_filter_config_for_engine(&mut bad_voices, &exe, ENGINE_CAMOUWOLF).is_err());
+
+        let mut env_cfg = Map::new();
+        env_cfg.insert("navigator.userAgent".into(), json!("Chrome/158"));
+        env_cfg.insert("window.outerWidth".into(), json!(1280));
+        env_cfg.insert("geolocation:latitude".into(), json!(10.8));
+        env_cfg.insert("window.devicePixelRatio".into(), json!(2.0));
+        prepare_camouwolf_env_config(&mut env_cfg);
+        assert!(env_cfg.contains_key("navigator.userAgent"));
+        assert!(!env_cfg.contains_key("window.outerWidth"));
+        assert!(!env_cfg.contains_key("geolocation:latitude"));
+        #[cfg(windows)]
+        assert!(!env_cfg.contains_key("window.devicePixelRatio"));
     }
 
     #[test]

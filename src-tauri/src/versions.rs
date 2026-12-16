@@ -1314,6 +1314,17 @@ impl Versions {
             let final_exe = final_target.join(&exe_filename);
             if detected_engine == ENGINE_CAMOUCAT {
                 let _ = crate::runtime::ensure_distribution_policies(&final_exe, "DuckDuckGo");
+            } else if detected_engine == ENGINE_CAMOUWOLF {
+                if let Err(err) = crate::runtime::ensure_camouwolf_sandbox_permissions(&final_exe) {
+                    let _ = self.store.log(
+                        "WARNING",
+                        &format!(
+                            "Could not configure Windows AppContainer permissions for {}: {}",
+                            id, err
+                        ),
+                        "",
+                    );
+                }
             }
             let record = json!({
                 "id": id,

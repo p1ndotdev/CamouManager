@@ -93,12 +93,13 @@ export default function ProfileEditor({
   const [saving, setSaving] = useState(false);
 
   const populateFromProfile = (p: Profile) => {
+    const nextEngine: BrowserEngine = p.engine === 'camouwolf' ? 'camouwolf' : 'camoucat';
     setSavedProfile(p);
     setName(p.name || '');
-    setEngine(p.engine || 'camoucat');
+    setEngine(nextEngine);
     setGroup(p.group || '');
     setTagsText((p.tags || []).join(', '));
-    setOs(p.os || 'windows');
+    setOs(nextEngine === 'camouwolf' ? 'windows' : p.os || 'windows');
     setBrowserVersion(p.browser_version || '');
     setScreenResolution(p.fingerprint_meta?.screen || '');
     setUsePreset(Boolean(p.fingerprint_meta?.use_preset));
@@ -212,13 +213,14 @@ export default function ProfileEditor({
   if (!open) return null;
 
   const isEdit = Boolean(savedProfile?.id);
+  const isCamouwolf = engine === 'camouwolf';
   const fingerprintChanged = Boolean(
     isEdit &&
       savedProfile &&
       (engine !== (savedProfile.engine || 'camoucat') ||
         os !== (savedProfile.os || 'windows') ||
         screenResolution !== (savedProfile.fingerprint_meta?.screen || '') ||
-        usePreset !== Boolean(savedProfile.fingerprint_meta?.use_preset))
+        (!isCamouwolf && usePreset !== Boolean(savedProfile.fingerprint_meta?.use_preset)))
   );
 
   const resolveLeastUsedProxyId = (): string => {
@@ -349,13 +351,14 @@ export default function ProfileEditor({
       screen: screenResolution,
     };
 
+    const effectiveOs = isCamouwolf ? 'windows' : os;
     const payload: Record<string, unknown> = {
       name: cleanName,
       engine,
       group: group.trim(),
       tags,
       note: note.trim(),
-      os,
+      os: effectiveOs,
       browser_version: browserVersion,
       search_engine: searchEngine.trim(),
       location: {
@@ -677,6 +680,9 @@ export default function ProfileEditor({
                 onChange={(e) => {
                   const nextEngine = e.target.value as BrowserEngine;
                   setEngine(nextEngine);
+                  if (nextEngine === 'camouwolf') {
+                    setOs('windows');
+                  }
                   setBrowserVersion('');
                   setVersionNotice(isEdit && (savedProfile?.browser_version || '') !== '');
                 }}
@@ -685,11 +691,22 @@ export default function ProfileEditor({
                 <option value="camouwolf">Camouwolf (Chromium)</option>
               </select>
             </Field>
-            <Field label={t('Hệ điều hành (OS):', 'Operating System (OS):')} htmlFor="profile-os">
-              <select id="profile-os" value={os} onChange={(e) => setOs(e.target.value)}>
+            <Field
+              label={t('Hệ điều hành (OS):', 'Operating System (OS):')}
+              htmlFor="profile-os"
+              hint={
+                isCamouwolf
+                  ? t(
+                      'Camouwolf trên Windows hiện chỉ hỗ trợ Windows vì sandbox renderer của bản build upstream (v158) lọc biến môi trường cấu hình, khiến giả lập macOS/Linux bị lệch danh tính. Hãy dùng Camoucat nếu cần macOS/Linux.',
+                      'Camouwolf on Windows currently supports Windows only because upstream’s renderer sandbox (v158) filters config env vars, causing macOS/Linux spoofing mismatches. Use Camoucat for macOS/Linux.'
+                    )
+                  : undefined
+              }
+            >
+              <select id="profile-os" value={isCamouwolf ? 'windows' : os} onChange={(e) => setOs(e.target.value)}>
                 <option value="windows">Windows</option>
-                <option value="macos">macOS</option>
-                <option value="linux">Linux</option>
+                {!isCamouwolf ? <option value="macos">macOS</option> : null}
+                {!isCamouwolf ? <option value="linux">Linux</option> : null}
               </select>
             </Field>
           </div>
@@ -744,42 +761,51 @@ export default function ProfileEditor({
             </div>
           ) : null}
 
-          <Field label={t('Công cụ tìm kiếm:', 'Search Engine:')} htmlFor="profile-search-engine">
-            <select id="profile-search-engine" value={searchEngine} onChange={(e) => setSearchEngine(e.target.value)}>
-              <option value="">
-                {t(
-                  `Mặc định hệ thống (${snapshot.settings?.default_search_engine || 'DuckDuckGo'})`,
-                  `System default (${snapshot.settings?.default_search_engine || 'DuckDuckGo'})`
-                )}
-              </option>
-              <option value="DuckDuckGo">DuckDuckGo</option>
-              <option value="Google">Google</option>
-              <option value="Bing">Bing</option>
-            </select>
-          </Field>
-          <div className="cm-field">
-            <label className="cm-row" style={{ cursor: 'pointer', fontWeight: 500 }}>
-              <input
-                type="checkbox"
-                className="cm-checkbox"
-                checked={usePreset}
-                onChange={(e) => setUsePreset(e.target.checked)}
-              />
-              <span>
-                {t(
-                  `Fingerprint mẫu ${engineLabel(engine)} (dữ liệu mới nhất)`,
-                  `${engineLabel(engine)} Preset Fingerprint (latest data)`
-                )}
-              </span>
-            </label>
-          </div>
+          {!isCamouwolf ? (
+            <>
+              <Field label={t('Công cụ tìm kiếm:', 'Search Engine:')} htmlFor="profile-search-engine">
+                <select id="profile-search-engine" value={searchEngine} onChange={(e) => setSearchEngine(e.target.value)}>
+                  <option value="">
+                    {t(
+                      `Mặc định hệ thống (${snapshot.settings?.default_search_engine || 'DuckDuckGo'})`,
+                      `System default (${snapshot.settings?.default_search_engine || 'DuckDuckGo'})`
+                    )}
+                  </option>
+                  <option value="DuckDuckGo">DuckDuckGo</option>
+                  <option value="Google">Google</option>
+                  <option value="Bing">Bing</option>
+                </select>
+              </Field>
+              <div className="cm-field">
+                <label className="cm-row" style={{ cursor: 'pointer', fontWeight: 500 }}>
+                  <input
+                    type="checkbox"
+                    className="cm-checkbox"
+                    checked={usePreset}
+                    onChange={(e) => setUsePreset(e.target.checked)}
+                  />
+                  <span>
+                    {t(
+                      `Fingerprint mẫu ${engineLabel(engine)} (dữ liệu mới nhất)`,
+                      `${engineLabel(engine)} Preset Fingerprint (latest data)`
+                    )}
+                  </span>
+                </label>
+              </div>
+            </>
+          ) : null}
 
           {fingerprintChanged ? (
             <div className="cm-banner cm-banner-warning" style={{ marginBottom: 12 }}>
-              {t(
-                'Lưu ý: Thay đổi Engine, Hệ điều hành, Độ phân giải màn hình hoặc chế độ Fingerprint mẫu sẽ tái tạo fingerprint mới và thay đổi danh tính thiết bị của hồ sơ này.',
-                'Note: Changing Engine, OS, Screen Resolution, or Preset Fingerprint mode will regenerate the fingerprint and alter this profile’s device identity.'
-              )}
+              {isCamouwolf
+                ? t(
+                    'Lưu ý: Thay đổi Engine, Hệ điều hành hoặc Độ phân giải màn hình sẽ tái tạo fingerprint mới và thay đổi danh tính thiết bị của hồ sơ này.',
+                    'Note: Changing Engine, OS, or Screen Resolution will regenerate the fingerprint and alter this profile’s device identity.'
+                  )
+                : t(
+                    'Lưu ý: Thay đổi Engine, Hệ điều hành, Độ phân giải màn hình hoặc chế độ Fingerprint mẫu sẽ tái tạo fingerprint mới và thay đổi danh tính thiết bị của hồ sơ này.',
+                    'Note: Changing Engine, OS, Screen Resolution, or Preset Fingerprint mode will regenerate the fingerprint and alter this profile’s device identity.'
+                  )}
             </div>
           ) : null}
 

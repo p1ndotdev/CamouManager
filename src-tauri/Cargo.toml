@@ -1,6 +1,6 @@
 [package]
 name = "camoumanager"
-version = "2.0.1"
+version = "2.0.2"
 description = "Local Camoucat and Camouwolf profile manager"
 authors = ["CamouManager"]
 license = "GPL-3.0-only"

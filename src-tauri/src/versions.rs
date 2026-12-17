@@ -17,8 +17,8 @@ use crate::engine::{
     normalize_engine, strip_engine_prefix, version_id_for, ENGINE_CAMOUCAT, ENGINE_CAMOUWOLF,
 };
 
-pub const CAMOUCAT_RELEASES_URL: &str = "https://api.github.com/repos/daijro/camoucat/releases";
-pub const CAMOUWOLF_RELEASES_URL: &str = "https://api.github.com/repos/CamouBrowser/camouwolf/releases";
+pub const CAMOUCAT_RELEASES_URL: &str = "https://api.github.com/repos/daijro/camoucat/releases?per_page=100";
+pub const CAMOUWOLF_RELEASES_URL: &str = "https://api.github.com/repos/CamouBrowser/camouwolf/releases?per_page=100";
 const APP_RELEASES_URL: &str = "https://api.github.com/repos/p1ndotdev/CamouManager/releases";
 const MAX_UNCOMPRESSED_ARCHIVE_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB safe limit
 const MAX_METADATA_HTTP_BYTES: usize = 8 * 1024 * 1024;
@@ -87,9 +87,44 @@ pub fn is_browser_release(tag: &str, name: &str) -> bool {
     if name_lower.starts_with("font") || name_lower.contains("fonts") {
         return false;
     }
-    let clean = tag.trim().trim_start_matches(['v', 'V']);
+    let clean = strip_engine_prefix(tag).trim().trim_start_matches(['v', 'V']);
     static RE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^\d+\.\d+").unwrap());
     RE.is_match(clean)
+}
+
+fn extract_sha256_for_asset(
+    text: &str,
+    asset_name: &str,
+    allow_single_bare_hash: bool,
+) -> Option<String> {
+    static SHA_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?i)^[a-f0-9]{64}$").unwrap());
+    let target = asset_name.trim();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(first) = parts.next() else { continue };
+        if SHA_RE.is_match(first) {
+            if let Some(rest) = trimmed.strip_prefix(first).map(str::trim_start) {
+                let fname = rest.trim_start_matches('*').trim();
+                let basename = fname.rsplit(['/', '\\']).next().unwrap_or(fname);
+                if basename.eq_ignore_ascii_case(target) {
+                    return Some(first.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    if allow_single_bare_hash {
+        static ANY_SHA_RE: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"(?i)\b[a-f0-9]{64}\b").unwrap());
+        if let Some(m) = ANY_SHA_RE.find(text) {
+            return Some(m.as_str().to_ascii_lowercase());
+        }
+    }
+    None
 }
 
 /// Parse tag like 'v156.0.1-beta.36' or 'camouwolf-v158.0.8127.36-1' into (version, build).
@@ -592,6 +627,9 @@ impl Versions {
 
         let mut results = Vec::new();
         for rel in releases_arr {
+            if rel.get("draft").and_then(Value::as_bool).unwrap_or(false) {
+                continue;
+            }
             let tag_name = rel.get("tag_name").and_then(Value::as_str).unwrap_or("");
             let rel_name = rel.get("name").and_then(Value::as_str).unwrap_or(tag_name);
 
@@ -636,28 +674,34 @@ impl Versions {
                 }
             }
 
-            // If digest field is not present, check companion .sha256 asset
+            // If digest field is not present, check companion .sha256 asset or SHA256SUMS.txt
             if expected_sha256.is_empty() {
                 let companion_name = format!("{}.sha256", asset_name);
-                if let Some(comp_asset) = assets.iter().find(|a| {
-                    a.get("name")
-                        .and_then(Value::as_str)
-                        .map(|n| n.eq_ignore_ascii_case(&companion_name))
-                        .unwrap_or(false)
-                }) {
-                    if let Some(c_url) = comp_asset.get("browser_download_url").and_then(Value::as_str) {
-                        if Url::parse(c_url).is_ok_and(|u| is_allowed_download_url(&u)) {
-                            if let Ok(c_resp) = self.transport.execute(HttpRequest {
-                                url: c_url.to_string(),
-                                headers: vec![("User-Agent".to_string(), "CamouManager".to_string())],
-                            }) {
-                                if c_resp.status == 200 {
-                                    if let Ok(c_text) = read_bounded_string(c_resp.body, MAX_SHA_HTTP_BYTES) {
-                                        static SHA_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-                                            regex::Regex::new(r"(?i)\b[a-f0-9]{64}\b").unwrap()
-                                        });
-                                        if let Some(m) = SHA_RE.find(&c_text) {
-                                            expected_sha256 = m.as_str().to_lowercase();
+                let checksum_candidates: [(&str, bool); 2] = [
+                    (companion_name.as_str(), true),
+                    ("SHA256SUMS.txt", false),
+                ];
+                for (candidate_name, allow_bare) in checksum_candidates {
+                    if !expected_sha256.is_empty() {
+                        break;
+                    }
+                    if let Some(comp_asset) = assets.iter().find(|a| {
+                        a.get("name")
+                            .and_then(Value::as_str)
+                            .map(|n| n.eq_ignore_ascii_case(candidate_name))
+                            .unwrap_or(false)
+                    }) {
+                        if let Some(c_url) = comp_asset.get("browser_download_url").and_then(Value::as_str) {
+                            if Url::parse(c_url).is_ok_and(|u| is_allowed_download_url(&u)) {
+                                if let Ok(c_resp) = self.transport.execute(HttpRequest {
+                                    url: c_url.to_string(),
+                                    headers: vec![("User-Agent".to_string(), "CamouManager".to_string())],
+                                }) {
+                                    if c_resp.status == 200 {
+                                        if let Ok(c_text) = read_bounded_string(c_resp.body, MAX_SHA_HTTP_BYTES) {
+                                            if let Some(hash) = extract_sha256_for_asset(&c_text, asset_name, allow_bare) {
+                                                expected_sha256 = hash;
+                                            }
                                         }
                                     }
                                 }
@@ -1399,7 +1443,11 @@ impl Versions {
             other => vec![normalize_engine(other)?],
         };
 
-        let mut last_result: Option<Value> = None;
+        let multi_engine = engines_to_check.len() > 1;
+        let mut results: Vec<Value> = Vec::new();
+        let mut updates: Vec<Value> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+
         for target_engine in engines_to_check {
             let eng_installed: Vec<Value> = installed_list
                 .iter()
@@ -1422,15 +1470,18 @@ impl Versions {
                         &format!("Failed to check for {} updates: {}", engine_title(target_engine), err_msg),
                         "",
                     );
-                    if last_result.is_none() {
-                        last_result = Some(json!({
-                            "engine": target_engine,
-                            "has_update": false,
-                            "latest_version": Value::Null,
-                            "current_version": current_id,
-                            "error": err_msg,
-                        }));
-                    }
+                    errors.push(if multi_engine {
+                        format!("{}: {}", engine_title(target_engine), err_msg)
+                    } else {
+                        err_msg.clone()
+                    });
+                    results.push(json!({
+                        "engine": target_engine,
+                        "has_update": false,
+                        "latest_version": Value::Null,
+                        "current_version": current_id,
+                        "error": err_msg,
+                    }));
                     continue;
                 }
             };
@@ -1453,14 +1504,12 @@ impl Versions {
             };
 
             if target_available.is_empty() {
-                if last_result.is_none() {
-                    last_result = Some(json!({
-                        "engine": target_engine,
-                        "has_update": false,
-                        "latest_version": Value::Null,
-                        "current_version": current_id,
-                    }));
-                }
+                results.push(json!({
+                    "engine": target_engine,
+                    "has_update": false,
+                    "latest_version": Value::Null,
+                    "current_version": current_id,
+                }));
                 continue;
             }
 
@@ -1515,22 +1564,49 @@ impl Versions {
                 }
             }
 
-            if has_update || result.get("error").is_some() {
-                return Ok(result);
+            if let Some(err) = result
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                errors.push(if multi_engine {
+                    format!("{}: {}", engine_title(target_engine), err)
+                } else {
+                    err.to_owned()
+                });
             }
-            if last_result.is_none() {
-                last_result = Some(result);
+            if result
+                .get("has_update")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                updates.push(result.clone());
             }
+            results.push(result);
         }
 
-        Ok(last_result.unwrap_or_else(|| {
-            json!({
-                "engine": default_engine,
-                "has_update": false,
-                "latest_version": Value::Null,
-                "current_version": "",
-            })
-        }))
+        let mut primary = updates
+            .first()
+            .or_else(|| results.iter().find(|r| r.get("error").is_some()))
+            .or_else(|| results.first())
+            .cloned()
+            .unwrap_or_else(|| {
+                json!({
+                    "engine": default_engine,
+                    "has_update": false,
+                    "latest_version": Value::Null,
+                    "current_version": "",
+                })
+            });
+        if let Some(obj) = primary.as_object_mut() {
+            obj.insert("has_update".into(), json!(!updates.is_empty()));
+            if !errors.is_empty() {
+                obj.insert("error".into(), json!(errors.join("; ")));
+            }
+            obj.insert("updates".into(), json!(updates));
+            obj.insert("results".into(), json!(results));
+        }
+        Ok(primary)
     }
 
     pub fn app_update_status(&self) -> Value {
@@ -1701,22 +1777,9 @@ impl Versions {
                         }) {
                             if s_resp.status == 200 {
                                 if let Ok(text) = read_bounded_string(s_resp.body, MAX_SHA_HTTP_BYTES) {
-                                    static SHA_RE: LazyLock<regex::Regex> =
-                                        LazyLock::new(|| regex::Regex::new(r"(?i)\b[a-f0-9]{64}\b").unwrap());
-                                    for line in text.lines() {
-                                        if line.contains(asset_name) {
-                                            if let Some(m) = SHA_RE.find(line) {
-                                                expected_sha256 = m.as_str().to_lowercase();
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    if expected_sha256.is_empty()
-                                        && sums_name.eq_ignore_ascii_case(&format!("{asset_name}.sha256"))
-                                    {
-                                        if let Some(m) = SHA_RE.find(&text) {
-                                            expected_sha256 = m.as_str().to_lowercase();
-                                        }
+                                    let allow_bare = sums_name.eq_ignore_ascii_case(&format!("{asset_name}.sha256"));
+                                    if let Some(hash) = extract_sha256_for_asset(&text, asset_name, allow_bare) {
+                                        expected_sha256 = hash;
                                     }
                                 }
                             }
@@ -3706,6 +3769,146 @@ pub mod tests {
         assert_eq!(wolves.len(), 1);
         assert_eq!(wolves[0]["id"], "camouwolf-v135.0.7049.115");
         assert_eq!(wolves[0]["engine"], ENGINE_CAMOUWOLF);
+        Ok(())
+    }
+
+    #[test]
+    fn test_is_browser_release_draft_filter_and_sha256sums_exact_match() -> Result<()> {
+        assert!(is_browser_release("camouwolf-v158.0.8127.36-1", "Camouwolf 158"));
+        assert!(is_browser_release("v156.0.1-beta.37", "Camoucat 156"));
+        assert!(!is_browser_release("fonts-v1.0", "Fonts Bundle"));
+
+        let sums = "\
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  camoufox-win-x64.zip.sha256\n\
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *./camoufox-win-x64.zip\n\
+cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  camoufox-win-x64.zip.bak\n";
+        assert_eq!(
+            extract_sha256_for_asset(sums, "camoufox-win-x64.zip", false).as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        assert_eq!(extract_sha256_for_asset(sums, "camoufox-win-x64", false), None);
+
+        let temp_dir = tempfile::tempdir()?;
+        let store = Arc::new(crate::store::Store::open(temp_dir.path())?);
+        let transport = Arc::new(MockTransport::new(|req: &HttpRequest| {
+            if req.url == CAMOUWOLF_RELEASES_URL {
+                let body = json!([
+                    {
+                        "tag_name": "camouwolf-v159.0.0.1",
+                        "name": "Draft Release",
+                        "draft": true,
+                        "prerelease": false,
+                        "assets": [{
+                            "name": "camouwolf-win-x64.zip",
+                            "browser_download_url": "https://github.com/CamouBrowser/camouwolf/releases/download/camouwolf-v159.0.0.1/camouwolf-win-x64.zip",
+                            "size": 100
+                        }]
+                    },
+                    {
+                        "tag_name": "camouwolf-v158.0.8127.36-1",
+                        "name": "Camouwolf 158",
+                        "draft": false,
+                        "prerelease": false,
+                        "assets": [
+                            {
+                                "name": "camouwolf-win-x64.zip",
+                                "browser_download_url": "https://github.com/CamouBrowser/camouwolf/releases/download/camouwolf-v158.0.8127.36-1/camouwolf-win-x64.zip",
+                                "size": 200
+                            },
+                            {
+                                "name": "SHA256SUMS.txt",
+                                "browser_download_url": "https://github.com/CamouBrowser/camouwolf/releases/download/camouwolf-v158.0.8127.36-1/SHA256SUMS.txt",
+                                "size": 90
+                            }
+                        ]
+                    }
+                ]);
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: Box::new(std::io::Cursor::new(body.to_string().into_bytes())),
+                });
+            }
+            if req.url.ends_with("SHA256SUMS.txt") {
+                let txt = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  camouwolf-win-x64.zip\n";
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: Box::new(std::io::Cursor::new(txt.as_bytes().to_vec())),
+                });
+            }
+            Err(anyhow!("unexpected url: {}", req.url))
+        }));
+        let versions = Versions::with_transport(store, transport);
+        let list = versions.available_for(Some(ENGINE_CAMOUWOLF))?;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["id"], "camouwolf-v158.0.8127.36-1");
+        assert_eq!(
+            list[0]["sha256"],
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_check_updates_multi_engine_inspects_all_installed_engines() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let store = Arc::new(crate::store::Store::open(temp_dir.path())?);
+
+        let cat_dir = store.versions_dir.join("v156.0.0");
+        fs::create_dir_all(&cat_dir)?;
+        fs::write(cat_dir.join("camoucat.exe"), b"cat-old")?;
+
+        let wolf_dir = store.versions_dir.join("camouwolf-v157.0.0.1");
+        fs::create_dir_all(&wolf_dir)?;
+        fs::write(wolf_dir.join("camouwolf.exe"), b"wolf-old")?;
+
+        let transport = Arc::new(MockTransport::new(|req: &HttpRequest| {
+            let body = if req.url == CAMOUCAT_RELEASES_URL {
+                json!([{
+                    "tag_name": "v156.0.2",
+                    "name": "Camoucat v156.0.2",
+                    "draft": false,
+                    "prerelease": false,
+                    "assets": [{
+                        "name": "camoucat-win-x64.zip",
+                        "browser_download_url": "https://github.com/daijro/camoucat/releases/download/v156.0.2/camoucat-win-x64.zip",
+                        "size": 100
+                    }]
+                }])
+            } else if req.url == CAMOUWOLF_RELEASES_URL {
+                json!([{
+                    "tag_name": "v158.0.8127.36-1",
+                    "name": "Camouwolf v158.0.8127.36-1",
+                    "draft": false,
+                    "prerelease": false,
+                    "assets": [{
+                        "name": "camouwolf-win-x64.zip",
+                        "browser_download_url": "https://github.com/CamouBrowser/camouwolf/releases/download/v158.0.8127.36-1/camouwolf-win-x64.zip",
+                        "size": 200
+                    }]
+                }])
+            } else {
+                return Err(anyhow!("unexpected url: {}", req.url));
+            };
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: Box::new(std::io::Cursor::new(body.to_string().into_bytes())),
+            })
+        }));
+
+        let versions = Versions::with_transport(store, transport);
+        let res = versions.check_updates()?;
+        assert_eq!(res["has_update"], true);
+        let updates = res["updates"].as_array().expect("updates array");
+        assert_eq!(updates.len(), 2, "both Camoucat and Camouwolf updates must be reported");
+        let engines: std::collections::HashSet<&str> = updates
+            .iter()
+            .filter_map(|u| u.get("engine").and_then(Value::as_str))
+            .collect();
+        assert!(engines.contains(ENGINE_CAMOUCAT));
+        assert!(engines.contains(ENGINE_CAMOUWOLF));
         Ok(())
     }
 }

@@ -67,7 +67,10 @@ fn main() {
         .expect("Không khởi động được CamouManager");
     app.run(|app,event| {
         if let tauri::RunEvent::Exit = event {
-            if let Some(backend) = app.try_state::<Arc<Backend>>() { let _ = backend.runtime.stop_all(); }
+            if let Some(backend) = app.try_state::<Arc<Backend>>() {
+                let _ = backend.runtime.stop_all();
+                backend.versions.apply_pending_app_update_on_exit();
+            }
         }
     });
 }

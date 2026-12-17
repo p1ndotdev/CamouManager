@@ -597,26 +597,45 @@ export function BackupInspectRestoreModal({
             </div>
 
             {(inspection.warning ||
+              inspection.has_proxy_credentials ||
               inspection.compatibility_warning ||
               (inspection.missing_versions && inspection.missing_versions.length > 0)) && (
               <div className="cm-banner cm-banner-danger" style={{ marginBottom: '12px' }}>
-                {inspection.warning ? <div>• {inspection.warning}</div> : null}
-                {inspection.compatibility_warning ? <div>• {inspection.compatibility_warning}</div> : null}
+                {inspection.has_proxy_credentials ||
+                (inspection.warning &&
+                  inspection.warning.toLowerCase().includes('proxy authentication credentials')) ? (
+                  <div>
+                    •{' '}
+                    {t(
+                      'Bản sao lưu chứa thông tin xác thực proxy (mật khẩu/token). Hãy bảo mật tệp sao lưu này.',
+                      'Archive contains saved proxy authentication credentials (passwords/tokens). Keep this backup secure.'
+                    )}
+                  </div>
+                ) : inspection.warning ? (
+                  <div>• {inspection.warning}</div>
+                ) : null}
                 {inspection.missing_versions && inspection.missing_versions.length > 0 ? (
                   <div>
                     •{' '}
                     {t(
-                      `Phiên bản trình duyệt chưa cài đặt trên máy: ${inspection.missing_versions.join(', ')}. Khôi phục giữ nguyên phiên bản đã ghim; cần cài phiên bản tương ứng trước khi chạy profile.`,
+                      `Phiên bản trình duyệt chưa cài đặt trên máy: ${inspection.missing_versions.join(', ')}. Khôi phục giữ nguyên phiên bản đã ghim; cần cài phiên bản tương ứng trước khi chạy hồ sơ.`,
                       `Browser versions not installed on this machine: ${inspection.missing_versions.join(', ')}. Restore preserves pinned versions; install the corresponding version before running the profile.`
                     )}
                   </div>
+                ) : inspection.compatibility_warning ? (
+                  <div>• {inspection.compatibility_warning}</div>
                 ) : null}
               </div>
             )}
 
             {inspection.compatibility_notes ? (
               <div className="cm-banner cm-banner-info" style={{ marginBottom: '12px' }}>
-                {inspection.compatibility_notes}
+                {inspection.compatibility_notes.toLowerCase().includes('portable across pcs')
+                  ? t(
+                      'Dữ liệu hồ sơ trình duyệt và tiện ích có thể chuyển giữa các máy tính. Máy đích cần cài phiên bản Camoucat hoặc Camouwolf tương ứng.',
+                      'Browser profile databases and addons are portable across PCs. Target system requires matching Camoucat or Camouwolf executable.'
+                    )
+                  : inspection.compatibility_notes}
               </div>
             ) : null}
 

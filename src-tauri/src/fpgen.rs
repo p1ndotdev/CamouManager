@@ -222,6 +222,7 @@ pub struct FpgenModel {
     ancestors: Vec<Vec<usize>>,
     data_buf: Vec<u8>,
     slices: Vec<Option<(u32, u32)>>,
+    raw_offsets: Vec<(usize, usize)>,
     firefox_b85: String,
     chrome_b85: String,
     os_b85: HashMap<&'static str, String>,
@@ -249,6 +250,153 @@ static CHROME_GPUS_MAC: LazyLock<Vec<TraceEntry>> = LazyLock::new(|| {
 });
 static CHROME_GPUS_LIN: LazyLock<Vec<TraceEntry>> = LazyLock::new(|| {
     MODEL.trace_browser("chrome", "gpu", "lin", &[]).expect("Linux Chrome GPUs must trace")
+});
+
+struct SlimGpuInfoTable {
+    data_buf: Vec<u8>,
+    slices: HashMap<usize, (u32, u32)>,
+    has_default: HashSet<usize>,
+    by_renderer: HashMap<String, Vec<usize>>,
+}
+
+impl SlimGpuInfoTable {
+    fn load(model: &FpgenModel) -> Result<Self> {
+        let Some(&gpu_info_idx) = model.nodes_by_lower.get("gpuinfo") else {
+            return Ok(Self {
+                data_buf: Vec::new(),
+                slices: HashMap::new(),
+                has_default: HashSet::new(),
+                by_renderer: HashMap::new(),
+            });
+        };
+
+        let mut target_indices: Vec<usize> = model.nodes[gpu_info_idx]
+            .possible_values
+            .iter()
+            .filter_map(|b85| base85_to_usize(b85).ok())
+            .filter(|&idx| idx < model.raw_offsets.len())
+            .collect();
+        target_indices.sort_unstable();
+        target_indices.dedup();
+
+        let mut data_buf = Vec::with_capacity(3 * 1024 * 1024);
+        let mut slices = HashMap::with_capacity(target_indices.len());
+        let mut has_default = HashSet::with_capacity(target_indices.len());
+        let mut by_renderer: HashMap<String, Vec<usize>> = HashMap::new();
+
+        let mut decoder = zstd::Decoder::new(Cursor::new(VALUES_DAT_ZST))?;
+        let mut skip_buf = [0u8; 64 * 1024];
+        let mut entry_buf: Vec<u8> = Vec::new();
+        let mut stream_pos: usize = 0;
+
+        for idx in target_indices {
+            let (offset, len) = model.raw_offsets[idx];
+            if offset < stream_pos {
+                bail!("Non-monotonic raw_offsets at gpuInfo index {idx}");
+            }
+            let mut to_skip = offset - stream_pos;
+            while to_skip > 0 {
+                let chunk = to_skip.min(skip_buf.len());
+                decoder.read_exact(&mut skip_buf[..chunk])?;
+                to_skip -= chunk;
+            }
+            entry_buf.resize(len, 0);
+            decoder.read_exact(&mut entry_buf)?;
+            stream_pos = offset + len;
+
+            let Ok(parsed) = serde_json::from_slice::<Value>(&entry_buf) else {
+                continue;
+            };
+            let Some(obj) = parsed.as_object() else {
+                continue;
+            };
+            let mut slim = Map::new();
+            if let Some(fmt) = obj.get("preferredCanvasFormat").and_then(Value::as_str) {
+                slim.insert("preferredCanvasFormat".into(), Value::String(fmt.to_owned()));
+            }
+            let renderer = obj
+                .get("unmaskedRenderer")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if let Some(ref r) = renderer {
+                slim.insert("unmaskedRenderer".into(), Value::String(r.clone()));
+            }
+            let mut entry_has_default = false;
+            if let Some(def) = obj
+                .get("adapter")
+                .and_then(|a| a.get("default"))
+                .and_then(Value::as_object)
+            {
+                let mut def_map = Map::new();
+                if let Some(info) = def.get("info") {
+                    if info.is_object() {
+                        entry_has_default = true;
+                    }
+                    def_map.insert("info".into(), info.clone());
+                }
+                if let Some(features) = def.get("features") {
+                    def_map.insert("features".into(), features.clone());
+                }
+                if let Some(limits) = def.get("limits") {
+                    def_map.insert("limits".into(), limits.clone());
+                }
+                let mut adapter_map = Map::new();
+                adapter_map.insert("default".into(), Value::Object(def_map));
+                slim.insert("adapter".into(), Value::Object(adapter_map));
+            }
+            let start = data_buf.len() as u32;
+            serde_json::to_writer(&mut data_buf, &Value::Object(slim))?;
+            let written = (data_buf.len() as u32) - start;
+            slices.insert(idx, (start, written));
+            if entry_has_default {
+                has_default.insert(idx);
+            }
+            if let Some(r) = renderer {
+                by_renderer.entry(r).or_default().push(idx);
+            }
+        }
+
+        data_buf.shrink_to_fit();
+        Ok(Self {
+            data_buf,
+            slices,
+            has_default,
+            by_renderer,
+        })
+    }
+
+    fn lookup_idx(&self, idx: usize) -> Option<Value> {
+        let &(start, len) = self.slices.get(&idx)?;
+        serde_json::from_slice(&self.data_buf[start as usize..(start + len) as usize]).ok()
+    }
+
+    fn lookup_b85(&self, b85: &str) -> Option<Value> {
+        let idx = base85_to_usize(b85).ok()?;
+        self.lookup_idx(idx)
+    }
+
+    fn pick_for_renderer(&self, renderer: &str, rng: &mut impl Rng) -> Option<Value> {
+        let candidates = self.by_renderer.get(renderer)?;
+        if candidates.is_empty() {
+            return None;
+        }
+        let with_default: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|idx| self.has_default.contains(idx))
+            .collect();
+        let pool = if with_default.is_empty() {
+            candidates.as_slice()
+        } else {
+            with_default.as_slice()
+        };
+        let picked = pool[rng.gen_range(0..pool.len())];
+        self.lookup_idx(picked)
+    }
+}
+
+static SLIM_GPU_INFO: LazyLock<SlimGpuInfoTable> = LazyLock::new(|| {
+    SlimGpuInfoTable::load(&MODEL).expect("bundled fpgen gpuInfo table must be valid")
 });
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -385,6 +533,7 @@ impl FpgenModel {
 
         let mut data_buf = Vec::with_capacity(total_needed_bytes);
         let mut slices = vec![None; values_map.len()];
+        let mut raw_offsets = Vec::with_capacity(values_map.len());
         let mut decoder = zstd::Decoder::new(Cursor::new(VALUES_DAT_ZST))?;
         let mut skip_buf = [0u8; 64 * 1024];
         let mut expected_offset: usize = 0;
@@ -400,6 +549,7 @@ impl FpgenModel {
                 .ok_or_else(|| anyhow!("Invalid length in values.json at index {idx}"))?
                 as usize;
             expected_offset += len;
+            raw_offsets.push((offset, len));
 
             if needed[idx] {
                 let start = data_buf.len() as u32;
@@ -422,6 +572,7 @@ impl FpgenModel {
             ancestors,
             data_buf,
             slices,
+            raw_offsets,
             firefox_b85: String::new(),
             chrome_b85: String::new(),
             os_b85: HashMap::new(),
@@ -1293,7 +1444,7 @@ pub fn generate_chrome_fingerprint(
         }
     }
 
-    // Ensure WebGL1/WebGL2 limits match the drawn GPU renderer
+    // Ensure WebGL1/WebGL2 limits and WebGPU gpuInfo match the drawn GPU renderer
     let gpu_b85 = sampled[gpu_idx];
     let gpu_renderer = root
         .get("gpu")
@@ -1301,6 +1452,36 @@ pub fn generate_chrome_fingerprint(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+
+    if let Some(&gpu_info_idx) = model.nodes_by_lower.get("gpuinfo") {
+        let gpu_info_table = &*SLIM_GPU_INFO;
+        let b85 = sampled[gpu_info_idx];
+        let sampled_val = (!b85.is_empty())
+            .then(|| gpu_info_table.lookup_b85(b85))
+            .flatten();
+        let sampled_matches_with_default = sampled_val.as_ref().is_some_and(|v| {
+            v.get("unmaskedRenderer").and_then(Value::as_str) == Some(gpu_renderer.as_str())
+                && v.get("adapter")
+                    .and_then(|a| a.get("default"))
+                    .and_then(|d| d.get("info"))
+                    .is_some_and(Value::is_object)
+        });
+        let chosen_gpu_info = if sampled_matches_with_default {
+            sampled_val
+        } else {
+            gpu_info_table
+                .pick_for_renderer(&gpu_renderer, &mut rng)
+                .or_else(|| {
+                    sampled_val.filter(|v| {
+                        v.get("unmaskedRenderer").and_then(Value::as_str)
+                            == Some(gpu_renderer.as_str())
+                    })
+                })
+        };
+        if let Some(val) = chosen_gpu_info {
+            root.insert("gpuInfo".into(), val);
+        }
+    }
     let mut webgl_props = Map::new();
     let w1_match = root
         .get("webgl")
@@ -1503,9 +1684,6 @@ pub fn gpu_fits_machine(
 
 fn context_config(prefix: &str, webgl: &Map<String, Value>, os_short: &str) -> Map<String, Value> {
     let mut out = Map::new();
-    if let Some(attrs) = webgl.get("contextAttributes") {
-        out.insert(format!("{prefix}:contextAttributes"), attrs.clone());
-    }
     if let Some(exts) = webgl.get("supportedExtensions").and_then(Value::as_array) {
         let filtered: Vec<Value> = exts
             .iter()

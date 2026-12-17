@@ -7,6 +7,7 @@ import {
 } from './api';
 import Backups from './Backups';
 import { Button } from './components';
+import Extensions from './Extensions';
 import { useI18n } from './i18n';
 import Profiles from './Profiles';
 import Proxies from './Proxies';
@@ -21,6 +22,7 @@ import type {
   Profile,
   Proxy,
   Settings as AppSettings,
+  SharedExtension,
   Status,
   StatusEvent,
   Version,
@@ -28,7 +30,7 @@ import type {
 
 const appIcon = new URL('../src-tauri/icons/icon.svg', import.meta.url).href;
 
-type Section = 'profiles' | 'proxies' | 'backups' | 'settings';
+type Section = 'profiles' | 'proxies' | 'extensions' | 'backups' | 'settings';
 
 interface NoticeItem {
   id: number;
@@ -72,6 +74,12 @@ function isSameProfileData(a: Profile, b: Profile): boolean {
   for (let i = 0; i < (a.extensions?.length || 0); i++) {
     if (a.extensions[i] !== b.extensions[i]) return false;
   }
+  if ((a.disabled_shared_extensions?.length || 0) !== (b.disabled_shared_extensions?.length || 0)) {
+    return false;
+  }
+  for (let i = 0; i < (a.disabled_shared_extensions?.length || 0); i++) {
+    if (a.disabled_shared_extensions![i] !== b.disabled_shared_extensions![i]) return false;
+  }
   if ((a.startup_urls?.length || 0) !== (b.startup_urls?.length || 0)) return false;
   for (let i = 0; i < (a.startup_urls?.length || 0); i++) {
     if (a.startup_urls[i] !== b.startup_urls[i]) return false;
@@ -113,6 +121,22 @@ function isSameVersionData(a: Version, b: Version): boolean {
     a.path === b.path &&
     a.installed_at === b.installed_at &&
     a.status === b.status
+  );
+}
+
+function isSameSharedExtensionData(a: SharedExtension, b: SharedExtension): boolean {
+  return (
+    a.id === b.id &&
+    a.engine === b.engine &&
+    a.name === b.name &&
+    a.version === b.version &&
+    a.identity === b.identity &&
+    a.gecko_id === b.gecko_id &&
+    a.folder === b.folder &&
+    a.enabled === b.enabled &&
+    Boolean(a.missing) === Boolean(b.missing) &&
+    Boolean(a.sync_supported) === Boolean(b.sync_supported) &&
+    a.updated_at === b.updated_at
   );
 }
 
@@ -203,6 +227,8 @@ export default function App() {
 
   const statusesRef = useRef<Record<string, Status>>({});
   const dismissedInstallKeyRef = useRef<string | null>(null);
+  const optimisticInstallUntilRef = useRef<number>(0);
+  const statusSeqRef = useRef<number>(0);
   const noticeTimerRef = useRef<number | null>(null);
   const refreshInFlightRef = useRef<Promise<void> | null>(null);
   const refreshQueuedRef = useRef(false);
@@ -265,12 +291,16 @@ export default function App() {
     }
     if (!isTerminal && incoming.state !== 'idle') {
       dismissedInstallKeyRef.current = null;
+      optimisticInstallUntilRef.current = 0;
     }
     setInstallation((prev) => {
       if (
         incoming.state === 'idle' &&
         prev &&
-        (prev.state === 'completed' || prev.state === 'cancelled' || prev.state === 'error')
+        (prev.state === 'completed' ||
+          prev.state === 'cancelled' ||
+          prev.state === 'error' ||
+          (prev.state === 'downloading' && Date.now() < optimisticInstallUntilRef.current))
       ) {
         return prev;
       }
@@ -281,7 +311,15 @@ export default function App() {
   const handleSetInstallation = useCallback(
     (updater: React.SetStateAction<InstallationStatus | null>) => {
       dismissedInstallKeyRef.current = null;
-      setInstallation(updater);
+      setInstallation((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        if (next && next.state === 'downloading' && next.downloaded_bytes === 0) {
+          optimisticInstallUntilRef.current = Date.now() + 5000;
+        } else if (!next || next.state !== 'downloading') {
+          optimisticInstallUntilRef.current = 0;
+        }
+        return next;
+      });
     },
     []
   );
@@ -297,6 +335,7 @@ export default function App() {
 
   const applyStatusEvent = useCallback(
     (evt: StatusEvent) => {
+      statusSeqRef.current += 1;
       if (evt.statuses) {
         applyStatuses(evt.statuses);
       }
@@ -329,39 +368,42 @@ export default function App() {
 
     const run = (async () => {
       try {
+        const seqBefore = statusSeqRef.current;
         const next = await request<AppSnapshot>('app.snapshot');
         setLoadError(null);
 
-        // Extract statuses from snapshot profiles
-        const snapStatuses: Record<string, Status> = {};
-        let running = 0;
-        for (const p of next.profiles || []) {
-          const st: Status = {
-            state: p.state || 'stopped',
-            pid: p.pid ?? null,
-            cpu_percent: p.cpu_percent ?? 0,
-            memory_mb: p.memory_mb ?? 0,
-            error: p.error ?? '',
-            egress_ip: p.location?.ip,
-          };
-          snapStatuses[p.id] = st;
-          if (st.state === 'running' || st.state === 'starting' || st.state === 'stopping') {
-            running += 1;
+        // Only overwrite live runtime state from snapshot if no newer app:status event arrived while in flight.
+        if (statusSeqRef.current === seqBefore) {
+          const snapStatuses: Record<string, Status> = {};
+          let running = 0;
+          for (const p of next.profiles || []) {
+            const st: Status = {
+              state: p.state || 'stopped',
+              pid: p.pid ?? null,
+              cpu_percent: p.cpu_percent ?? 0,
+              memory_mb: p.memory_mb ?? 0,
+              error: p.error ?? '',
+              egress_ip: p.location?.ip,
+            };
+            snapStatuses[p.id] = st;
+            if (st.state === 'running' || st.state === 'starting' || st.state === 'stopping') {
+              running += 1;
+            }
           }
-        }
-        applyStatuses(snapStatuses);
-        setRunningCount((prev) => (prev === running ? prev : running));
+          applyStatuses(snapStatuses);
+          setRunningCount((prev) => (prev === running ? prev : running));
 
-        if (next.backup) {
-          setBackupState((prev) => (isSameBackupState(prev, next.backup) ? prev : next.backup));
-        }
-        if (next.installation) {
-          applyInstallation(next.installation);
-        }
-        if (next.app_update) {
-          setAppUpdate((prev) =>
-            isSameAppUpdate(prev, next.app_update) ? prev : next.app_update || null
-          );
+          if (next.backup) {
+            setBackupState((prev) => (isSameBackupState(prev, next.backup) ? prev : next.backup));
+          }
+          if (next.installation) {
+            applyInstallation(next.installation);
+          }
+          if (next.app_update) {
+            setAppUpdate((prev) =>
+              isSameAppUpdate(prev, next.app_update) ? prev : next.app_update || null
+            );
+          }
         }
 
         // Reconcile snapshot reusing unchanged object references to prevent render churn
@@ -407,6 +449,21 @@ export default function App() {
             return nv;
           });
 
+          const prevShared = prev.shared_extensions || [];
+          const nextShared = next.shared_extensions || [];
+          const prevSharedById = new Map<string, SharedExtension>();
+          for (const ext of prevShared) prevSharedById.set(ext.id, ext);
+          let sharedSame = prevShared.length === nextShared.length;
+          const mergedShared = nextShared.map((nextExt, i) => {
+            const old = prevSharedById.get(nextExt.id);
+            if (old && isSameSharedExtensionData(old, nextExt)) {
+              if (prevShared[i] !== old) sharedSame = false;
+              return old;
+            }
+            sharedSame = false;
+            return nextExt;
+          });
+
           const settingsSame = isSameSettingsData(prev.settings, next.settings);
           const fpSame = isSameFingerprintData(prev.fingerprint_data, next.fingerprint_data);
           const backupSame = isSameBackupState(prev.backup, next.backup);
@@ -417,6 +474,7 @@ export default function App() {
             profilesSame &&
             proxiesSame &&
             versionsSame &&
+            sharedSame &&
             settingsSame &&
             fpSame &&
             backupSame &&
@@ -432,6 +490,7 @@ export default function App() {
             profiles: profilesSame ? prev.profiles : mergedProfiles,
             proxies: proxiesSame ? prev.proxies : mergedProxies,
             versions: versionsSame ? prev.versions : mergedVersions,
+            shared_extensions: sharedSame ? prevShared : mergedShared,
             settings: settingsSame ? prev.settings : next.settings,
             fingerprint_data: fpSame ? prev.fingerprint_data : next.fingerprint_data,
             backup: backupSame ? prev.backup : next.backup,
@@ -565,6 +624,14 @@ export default function App() {
         </button>
         <button
           type="button"
+          className={`cm-nav-btn ${activeSection === 'extensions' ? 'cm-nav-btn-active' : ''}`}
+          aria-current={activeSection === 'extensions' ? 'page' : undefined}
+          onClick={() => setActiveSection('extensions')}
+        >
+          {t('Tiện ích', 'Extensions')}
+        </button>
+        <button
+          type="button"
           className={`cm-nav-btn ${activeSection === 'backups' ? 'cm-nav-btn-active' : ''}`}
           aria-current={activeSection === 'backups' ? 'page' : undefined}
           onClick={() => setActiveSection('backups')}
@@ -633,6 +700,13 @@ export default function App() {
         ) : activeSection === 'proxies' ? (
           <Proxies
             snapshot={effectiveSnapshot}
+            onRefresh={refreshSnapshot}
+            onMessage={showMessage}
+          />
+        ) : activeSection === 'extensions' ? (
+          <Extensions
+            snapshot={effectiveSnapshot}
+            statuses={statuses}
             onRefresh={refreshSnapshot}
             onMessage={showMessage}
           />

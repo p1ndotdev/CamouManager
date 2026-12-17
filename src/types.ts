@@ -37,6 +37,7 @@ export interface Profile {
   startup_urls: string[];
   bookmarks: {title: string; url: string}[];
   extensions: string[];
+  disabled_shared_extensions?: string[];
   fingerprint?: Record<string, unknown>;
   fingerprint_meta?: {
     use_preset?: boolean;
@@ -191,9 +192,52 @@ export interface AppUpdateStatus {
   error: string;
 }
 
+export interface SharedExtension {
+  id: string;
+  engine: BrowserEngine;
+  name: string;
+  version: string;
+  identity: string;
+  gecko_id?: string;
+  folder: string;
+  enabled: boolean;
+  missing?: boolean;
+  sync_supported?: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface ExtensionSyncProfileInfo {
+  id: string;
+  name: string;
+  group: string;
+  running: boolean;
+  disabled_for_profile: boolean;
+  has_data: boolean;
+  data_bytes: number;
+  storage_id?: string | null;
+}
+
+export interface ExtensionSyncInspection {
+  extension_id: string;
+  extension_name: string;
+  engine: BrowserEngine;
+  sync_supported: boolean;
+  profiles: ExtensionSyncProfileInfo[];
+}
+
+export interface ExtensionSyncResult {
+  extension_id: string;
+  extension_name: string;
+  source_profile_id: string;
+  succeeded: string[];
+  errors: {id: string; message: string}[];
+}
+
 export interface AppSnapshot {
   profiles: Profile[];
   proxies: Proxy[];
+  shared_extensions?: SharedExtension[];
   versions: Version[];
   settings: Settings;
   fingerprint_data: FingerprintData;

@@ -426,7 +426,7 @@ export default function Proxies({ snapshot, onRefresh, onMessage }: PageProps) {
               disabled={checkingId !== null}
               onClick={() => handleCheckSingle(px.id)}
             >
-              {t('Test', 'Test')}
+              {t('Kiểm tra', 'Test')}
             </Button>
             <Button
               size="sm"
@@ -519,6 +519,7 @@ export default function Proxies({ snapshot, onRefresh, onMessage }: PageProps) {
             {(snapshot.proxies || []).map((px) => (
               <option key={px.id} value={px.id}>
                 {px.name || maskServerString(px.server)}
+                {px.enabled === false ? ` [${t('Đang tắt', 'Disabled')}]` : ''}
               </option>
             ))}
           </select>
@@ -684,6 +685,7 @@ function ProxyEditModal({ proxy, onClose, onSaved, onMessage }: ProxyEditModalPr
       // Test proxy parameters
       const testPayload: Record<string, unknown> = {
         server: srv,
+        persist: false,
       };
       if (isEdit || username) testPayload.username = username;
       if (clearPassword) {

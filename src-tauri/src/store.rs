@@ -37,6 +37,7 @@ pub struct Store {
     pub profiles_dir: PathBuf,
     pub versions_dir: PathBuf,
     pub backups_dir: PathBuf,
+    pub shared_addons_dir: PathBuf,
     pub operation: ReentrantMutex<()>,
     db: Mutex<Connection>,
 }
@@ -54,7 +55,8 @@ impl Store {
         let profiles_dir = root.join("profiles");
         let versions_dir = root.join("versions");
         let backups_dir = root.join("backups");
-        for directory in [&profiles_dir, &versions_dir, &backups_dir] { crate::files::reject_link(directory)?; fs::create_dir_all(directory)?; }
+        let shared_addons_dir = root.join("shared-addons");
+        for directory in [&profiles_dir, &versions_dir, &backups_dir, &shared_addons_dir] { crate::files::reject_link(directory)?; fs::create_dir_all(directory)?; }
         crate::files::reject_link(&root.join("state.sqlite3"))?;
         crate::backups::cleanup_legacy_residues(&root)?;
         cleanup_orphaned_staging(&root);
@@ -65,10 +67,10 @@ impl Store {
             CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY CHECK(id=1),payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY AUTOINCREMENT,time TEXT NOT NULL,level TEXT NOT NULL,message TEXT NOT NULL,profile_id TEXT NOT NULL);
             PRAGMA user_version=3;")?;
-        Ok(Self { root, profiles_dir, versions_dir, backups_dir, operation: ReentrantMutex::new(()), db: Mutex::new(db) })
+        Ok(Self { root, profiles_dir, versions_dir, backups_dir, shared_addons_dir, operation: ReentrantMutex::new(()), db: Mutex::new(db) })
     }
     fn kind(kind: &str) -> Result<()> {
-        if !["profiles", "proxies", "versions"].contains(&kind) { bail!("Loại dữ liệu không hợp lệ"); }
+        if !["profiles", "proxies", "versions", "shared_extensions"].contains(&kind) { bail!("Loại dữ liệu không hợp lệ"); }
         Ok(())
     }
     pub fn list(&self, kind: &str) -> Result<Vec<Value>> {
@@ -105,7 +107,14 @@ impl Store {
             safe_component(&id)?;
             let old: Option<String> = transaction.query_row("SELECT payload FROM records WHERE kind=? AND id=?", params![kind, id], |row| row.get(0)).optional()?;
             let previous = old.map(|s| serde_json::from_str::<Value>(&s)).transpose()?;
-            let created = previous.as_ref().and_then(|v| v.get("created_at")).and_then(Value::as_str).unwrap_or(&now).to_owned();
+            let created = previous
+                .as_ref()
+                .and_then(|v| v.get("created_at"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| map.get("created_at").and_then(Value::as_str).filter(|s| !s.is_empty()))
+                .unwrap_or(&now)
+                .to_owned();
             map.insert("id".into(), Value::String(id.clone()));
             map.insert("created_at".into(), Value::String(created));
             map.insert("updated_at".into(), Value::String(now.clone()));
@@ -118,6 +127,16 @@ impl Store {
     pub fn delete(&self, kind: &str, id: &str) -> Result<()> {
         Self::kind(kind)?;
         self.db.lock().execute("DELETE FROM records WHERE kind=? AND id=?", params![kind, id])?;
+        Ok(())
+    }
+    pub fn delete_many(&self, kind: &str, ids: &[String]) -> Result<()> {
+        Self::kind(kind)?;
+        let mut db = self.db.lock();
+        let transaction = db.transaction()?;
+        for id in ids {
+            transaction.execute("DELETE FROM records WHERE kind=? AND id=?", params![kind, id])?;
+        }
+        transaction.commit()?;
         Ok(())
     }
     pub fn settings(&self) -> Result<Value> {
@@ -163,6 +182,18 @@ impl Store {
             .to_owned();
         if !proxy_id.is_empty() && self.get("proxies", &proxy_id)?.is_none() {
             bail!("Proxy mặc định không tồn tại");
+        }
+        let startup_url = target
+            .get("default_startup_url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if !startup_url.is_empty() {
+            let validated = crate::profiles::validate_url(&startup_url)?;
+            target.insert("default_startup_url".into(), json!(validated));
+        } else {
+            target.insert("default_startup_url".into(), json!(""));
         }
         self.db.lock().execute("INSERT INTO settings(id,payload) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload", [serde_json::to_string(&settings)?])?;
         Ok(settings)
@@ -225,6 +256,19 @@ fn cleanup_orphaned_staging(root: &Path) {
             }
         }
     }
+    let profiles_dir = root.join("profiles");
+    if let Ok(entries) = fs::read_dir(&profiles_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with("_delete_stage_") {
+                let p = entry.path();
+                if crate::files::reject_link(&p).is_ok() && p.is_dir() {
+                    let _ = fs::remove_dir_all(&p);
+                }
+            }
+        }
+    }
     let versions_dir = root.join("versions");
     if let Ok(entries) = fs::read_dir(&versions_dir) {
         for entry in entries.flatten() {
@@ -255,6 +299,21 @@ fn cleanup_orphaned_staging(root: &Path) {
                 let p = entry.path();
                 if crate::files::reject_link(&p).is_ok() && p.is_file() {
                     let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+    let shared_addons_dir = root.join("shared-addons");
+    for sub in [shared_addons_dir.clone(), shared_addons_dir.join("camoucat"), shared_addons_dir.join("camouwolf")] {
+        if let Ok(entries) = fs::read_dir(&sub) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with(".shared-addon-stage-") || name_str.starts_with(".shared-addon-remove-") {
+                    let p = entry.path();
+                    if crate::files::reject_link(&p).is_ok() && p.is_dir() {
+                        let _ = fs::remove_dir_all(&p);
+                    }
                 }
             }
         }

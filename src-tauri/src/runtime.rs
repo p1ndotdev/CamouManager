@@ -46,6 +46,7 @@ const WINDOWS_11_MARKER_FONTS: &[&str] = &[
 const VOICE_FIELDS: &[&str] = &["lang", "name", "voiceUri", "isDefault", "isLocalService"];
 
 const CAMOU_CHUNK_SIZE: usize = if cfg!(windows) { 2047 } else { 32767 };
+const LAUNCH_CANCELLED_MSG: &str = "Launch cancelled: profile was stopped";
 
 
 /// Strip Windows extended-length `\\?\` prefix for Gecko `nsIFile` / `-profile` CLI arguments.
@@ -1456,7 +1457,194 @@ pub fn ensure_camouwolf_sandbox_permissions(executable_path: &Path) -> Result<()
     }
 }
 
+pub fn prepare_chromium_geolocation_addon(
+    profile_dir: &Path,
+    lat: f64,
+    lng: f64,
+    accuracy: f64,
+) -> Result<PathBuf> {
+    if !lat.is_finite() || lat.abs() > 90.0 || !lng.is_finite() || lng.abs() > 180.0 {
+        bail!("Invalid geolocation coordinates ({lat}, {lng})");
+    }
+    let acc = if accuracy.is_finite() && accuracy > 0.0 {
+        accuracy.max(1.0)
+    } else {
+        50.0
+    };
+    reject_link(profile_dir)?;
+    let addons_root = profile_dir.join("manager-addons");
+    reject_link(&addons_root)?;
+    fs::create_dir_all(&addons_root)?;
+    let addon_dir = addons_root.join("geolocation");
+    reject_link(&addon_dir)?;
+    fs::create_dir_all(&addon_dir)?;
+
+    let manifest_path = addon_dir.join("manifest.json");
+    let script_path = addon_dir.join("geo.js");
+    reject_link(&manifest_path)?;
+    reject_link(&script_path)?;
+
+    let manifest = json!({
+        "manifest_version": 3,
+        "name": "CamouManager Geolocation",
+        "version": "1.0.0",
+        "content_scripts": [
+            {
+                "matches": ["<all_urls>"],
+                "js": ["geo.js"],
+                "run_at": "document_start",
+                "world": "MAIN",
+                "all_frames": true,
+                "match_about_blank": true,
+                "match_origin_as_fallback": true
+            }
+        ]
+    });
+    fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+
+    let geo_js = format!(
+        r#"(function() {{
+  "use strict";
+  const LAT = {lat};
+  const LNG = {lng};
+  const ACC = {acc};
+
+  function makePosition() {{
+    const coordsProto = typeof GeolocationCoordinates !== "undefined" ? GeolocationCoordinates.prototype : Object.prototype;
+    const posProto = typeof GeolocationPosition !== "undefined" ? GeolocationPosition.prototype : Object.prototype;
+    const coords = Object.create(coordsProto);
+    Object.defineProperties(coords, {{
+      latitude: {{ value: LAT, enumerable: true }},
+      longitude: {{ value: LNG, enumerable: true }},
+      accuracy: {{ value: ACC, enumerable: true }},
+      altitude: {{ value: null, enumerable: true }},
+      altitudeAccuracy: {{ value: null, enumerable: true }},
+      heading: {{ value: null, enumerable: true }},
+      speed: {{ value: null, enumerable: true }},
+      toJSON: {{
+        value: function() {{
+          return {{
+            latitude: LAT,
+            longitude: LNG,
+            accuracy: ACC,
+            altitude: null,
+            altitudeAccuracy: null,
+            heading: null,
+            speed: null
+          }};
+        }},
+        enumerable: false
+      }}
+    }});
+    const ts = Date.now();
+    const pos = Object.create(posProto);
+    Object.defineProperties(pos, {{
+      coords: {{ value: coords, enumerable: true }},
+      timestamp: {{ value: ts, enumerable: true }},
+      toJSON: {{
+        value: function() {{
+          return {{ coords: coords.toJSON(), timestamp: ts }};
+        }},
+        enumerable: false
+      }}
+    }});
+    return pos;
+  }}
+
+  if (typeof Geolocation !== "undefined" && Geolocation.prototype) {{
+    const watches = new Map();
+    let nextWatchId = 1;
+
+    const getCurrentPosition = function getCurrentPosition(success, error, options) {{
+      if (typeof success !== "function") {{
+        throw new TypeError("Failed to execute 'getCurrentPosition' on 'Geolocation': parameter 1 is not of type 'PositionCallback'.");
+      }}
+      setTimeout(function() {{
+        try {{ success(makePosition()); }} catch (_) {{}}
+      }}, 15);
+    }};
+    const watchPosition = function watchPosition(success, error, options) {{
+      if (typeof success !== "function") {{
+        throw new TypeError("Failed to execute 'watchPosition' on 'Geolocation': parameter 1 is not of type 'PositionCallback'.");
+      }}
+      const watchId = nextWatchId++;
+      const timer = setTimeout(function() {{
+        if (!watches.has(watchId)) return;
+        try {{ success(makePosition()); }} catch (_) {{}}
+      }}, 15);
+      watches.set(watchId, timer);
+      return watchId;
+    }};
+    const clearWatch = function clearWatch(watchId) {{
+      const timer = watches.get(watchId);
+      if (timer !== undefined) {{
+        clearTimeout(timer);
+        watches.delete(watchId);
+      }}
+    }};
+
+    Object.defineProperty(getCurrentPosition, "length", {{ value: 1 }});
+    Object.defineProperty(watchPosition, "length", {{ value: 1 }});
+    Object.defineProperty(clearWatch, "length", {{ value: 1 }});
+
+    Object.defineProperty(Geolocation.prototype, "getCurrentPosition", {{
+      value: getCurrentPosition,
+      configurable: true,
+      writable: true
+    }});
+    Object.defineProperty(Geolocation.prototype, "watchPosition", {{
+      value: watchPosition,
+      configurable: true,
+      writable: true
+    }});
+    Object.defineProperty(Geolocation.prototype, "clearWatch", {{
+      value: clearWatch,
+      configurable: true,
+      writable: true
+    }});
+  }}
+
+  if (typeof Permissions !== "undefined" && Permissions.prototype && typeof Permissions.prototype.query === "function") {{
+    const origQuery = Permissions.prototype.query;
+    const query = function query(descriptor) {{
+      if (descriptor && descriptor.name === "geolocation") {{
+        const statusProto = typeof PermissionStatus !== "undefined" ? PermissionStatus.prototype : Object.prototype;
+        const status = Object.create(statusProto);
+        Object.defineProperties(status, {{
+          name: {{ value: "geolocation", enumerable: true }},
+          state: {{ value: "granted", enumerable: true }},
+          onchange: {{ value: null, writable: true, enumerable: true }},
+          addEventListener: {{ value: function() {{}}, enumerable: false }},
+          removeEventListener: {{ value: function() {{}}, enumerable: false }},
+          dispatchEvent: {{ value: function() {{ return false; }}, enumerable: false }}
+        }});
+        return Promise.resolve(status);
+      }}
+      return origQuery.call(this, descriptor);
+    }};
+    Object.defineProperty(query, "length", {{ value: 1 }});
+    Object.defineProperty(Permissions.prototype, "query", {{
+      value: query,
+      configurable: true,
+      writable: true
+    }});
+  }}
+}})();
+"#
+    );
+    fs::write(&script_path, geo_js)?;
+    Ok(addon_dir)
+}
+
 pub fn prepare_chromium_preferences(browser_dir: &Path, has_bookmarks: bool) -> Result<()> {
+    prepare_chromium_preferences_with_options(browser_dir, has_bookmarks, false)
+}
+
+pub fn prepare_chromium_preferences_with_options(
+    browser_dir: &Path,
+    has_bookmarks: bool,
+    block_native_geolocation: bool,
+) -> Result<()> {
     use std::io::{Read as _, Write as _};
 
     reject_link(browser_dir)?;
@@ -1493,6 +1681,24 @@ pub fn prepare_chromium_preferences(browser_dir: &Path, has_bookmarks: bool) -> 
     let profile_map = profile_obj.as_object_mut().expect("profile object");
     profile_map.insert("exit_type".into(), json!("Normal"));
     profile_map.insert("exited_cleanly".into(), json!(true));
+
+    if block_native_geolocation {
+        let content_settings = profile_map
+            .entry("default_content_setting_values")
+            .or_insert_with(|| json!({}));
+        if !content_settings.is_object() {
+            *content_settings = json!({});
+        }
+        content_settings
+            .as_object_mut()
+            .expect("default_content_setting_values object")
+            .insert("geolocation".into(), json!(2));
+    } else if let Some(content_settings) = profile_map
+        .get_mut("default_content_setting_values")
+        .and_then(Value::as_object_mut)
+    {
+        content_settings.remove("geolocation");
+    }
 
     if has_bookmarks {
         let bm_bar = root_obj.entry("bookmark_bar").or_insert_with(|| json!({}));
@@ -2089,7 +2295,7 @@ fn spawn_stderr_reader(
                             if logged_messages.len() < MAX_LOGGED_ERRORS
                                 && is_noteworthy_browser_stderr(trimmed)
                             {
-                                let clean = redact(trimmed);
+                                let clean = store.redact_text(trimmed);
                                 if logged_messages.insert(clean.clone()) {
                                     let _ = store.log(
                                         "WARNING",
@@ -2131,13 +2337,21 @@ impl Runtime {
     }
 
     fn record_launch_failure(&self, id: &str, err: anyhow::Error) -> anyhow::Error {
-        let clean = self.store.redact_text(&err.to_string());
+        let raw_msg = err.to_string();
+        let clean = self.store.redact_text(&raw_msg);
         let mut sessions = self.sessions.lock();
+        if raw_msg == LAUNCH_CANCELLED_MSG {
+            if let Some(session) = sessions.get_mut(id) {
+                session.finish_stop();
+                session.stopping = false;
+            }
+            return anyhow!(LAUNCH_CANCELLED_MSG);
+        }
         if let Some(session) = sessions.get_mut(id) {
             if session.stopping && session.error.is_empty() {
                 session.finish_stop();
                 session.stopping = false;
-                return anyhow!("Launch cancelled: profile was stopped");
+                return anyhow!(LAUNCH_CANCELLED_MSG);
             }
             session.finish_stop();
         }
@@ -2359,13 +2573,25 @@ impl Runtime {
             for stale_lock in stale_locks {
                 let lock_path = browser_dir.join(stale_lock);
                 if lock_path.exists() {
-                    let _ = fs::remove_file(&lock_path);
+                    if let Err(err) = fs::remove_file(&lock_path) {
+                        if err.kind() != std::io::ErrorKind::NotFound {
+                            let _ = self.store.log(
+                                "WARNING",
+                                &format!(
+                                    "Could not remove stale lock '{}': {err}",
+                                    lock_path.display()
+                                ),
+                                id,
+                            );
+                        }
+                    }
                 }
             }
 
-            // 6. Validate and resolve managed extensions & bookmarks
+            // 6. Validate and resolve managed extensions (profile-specific + shared) & bookmarks
             let mut warnings: Vec<String> = Vec::new();
             let mut addon_paths: Vec<String> = Vec::new();
+            let mut loaded_identities: std::collections::HashSet<String> = std::collections::HashSet::new();
             let addons_canonical = addons_dir.canonicalize()?;
 
             if let Some(ext_list) = profile.get("extensions").and_then(Value::as_array) {
@@ -2402,6 +2628,9 @@ impl Runtime {
                     }
                     match ext_dir.canonicalize() {
                         Ok(canon) if canon.starts_with(&addons_canonical) => {
+                            if let Some(ident) = crate::extensions::read_manifest_identity(&canon, &profile_engine) {
+                                loaded_identities.insert(ident);
+                            }
                             addon_paths.push(browser_path_string(&canon));
                         }
                         _ => {
@@ -2413,6 +2642,22 @@ impl Runtime {
                         }
                     }
                 }
+            }
+
+            let (shared_addons, shared_warnings) = crate::extensions::resolve_shared_addons_for_profile(
+                &self.store,
+                &profile,
+                &profile_engine,
+            );
+            for w in shared_warnings {
+                let _ = self.store.log("WARNING", &w, id);
+                warnings.push(w);
+            }
+            for (ident, canon) in shared_addons {
+                if !ident.is_empty() && !loaded_identities.insert(ident) {
+                    continue;
+                }
+                addon_paths.push(browser_path_string(&canon));
             }
 
             let bookmarks_slice = profile
@@ -2481,8 +2726,64 @@ impl Runtime {
                 }
                 prepare_chromium_bookmarks(&browser_dir, bookmarks_slice)
                     .context("Chromium bookmarks preparation failed")?;
-                prepare_chromium_preferences(&browser_dir, !clean_bms.is_empty())
+
+                // Camouwolf does not consume `geolocation:*` from `CAMOU_CONFIG_*`;
+                // enforce spoofed geolocation via a managed MAIN-world MV3 content script
+                // and block Chromium's native geolocation permission as defense-in-depth.
+                let geo_override = config_map
+                    .get("geolocation:latitude")
+                    .and_then(Value::as_f64)
+                    .zip(config_map.get("geolocation:longitude").and_then(Value::as_f64))
+                    .filter(|(lat, lng)| {
+                        lat.is_finite() && lat.abs() <= 90.0 && lng.is_finite() && lng.abs() <= 180.0
+                    });
+                if let Some((lat, lng)) = geo_override {
+                    let acc = config_map
+                        .get("geolocation:accuracy")
+                        .and_then(Value::as_f64)
+                        .filter(|a| a.is_finite() && *a > 0.0)
+                        .unwrap_or(50.0);
+                    let geo_addon_dir =
+                        prepare_chromium_geolocation_addon(&profile_dir, lat, lng, acc)
+                            .context("Chromium geolocation addon preparation failed")?;
+                    addon_paths.push(browser_path_string(&geo_addon_dir));
+                    prepare_chromium_preferences_with_options(
+                        &browser_dir,
+                        !clean_bms.is_empty(),
+                        true,
+                    )
                     .context("Chromium preferences preparation failed")?;
+                } else {
+                    let stale_geo_dir = profile_dir.join("manager-addons").join("geolocation");
+                    if stale_geo_dir.exists() && reject_link(&stale_geo_dir).is_ok() {
+                        let _ = fs::remove_dir_all(&stale_geo_dir);
+                    }
+                    prepare_chromium_preferences_with_options(
+                        &browser_dir,
+                        !clean_bms.is_empty(),
+                        false,
+                    )
+                    .context("Chromium preferences preparation failed")?;
+                }
+
+                // Backfill `cpu:identity` ephemerally for older Camouwolf profiles created before
+                // CPU arithmetic alignment was emitted.
+                if !config_map.contains_key("cpu:identity") {
+                    let renderer = config_map
+                        .get("webGl:renderer")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let hc = config_map
+                        .get("navigator.hardwareConcurrency")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(8);
+                    let cpu_id = crate::fingerprints::infer_camouwolf_cpu_identity(
+                        string(&profile, "os"),
+                        renderer,
+                        hc,
+                    );
+                    config_map.insert("cpu:identity".into(), json!(cpu_id));
+                }
 
                 if let Some(ref px) = camouwolf_proxy {
                     if let Some((ref host_port, ref user, ref pass)) = px.socks5_credentials {
@@ -2824,7 +3125,11 @@ impl Runtime {
                 cmd.arg("-headless");
             }
             cmd.arg("-wait-for-browser");
-            let _ = ensure_distribution_policies(&exe_path, &search_engine);
+            if let Err(err) = ensure_distribution_policies(&exe_path, &search_engine) {
+                let msg = format!("Could not update browser distribution policies: {err}");
+                let _ = self.store.log("WARNING", &msg, id);
+                warnings.push(msg);
+            }
             if !headless {
                 cmd.arg("-foreground");
                 prepare_browser_chrome_css(&exe_path)?;
@@ -2911,7 +3216,7 @@ impl Runtime {
                     stderr,
                     Arc::clone(&stderr_tail),
                     Some(Arc::clone(&debug_endpoint)),
-                    None,
+                    Some((Arc::clone(&self.store), id.to_owned())),
                 );
             }
 
@@ -4748,5 +5053,68 @@ mod tests {
         append_stderr_line(&mut buf, "dòng cuối tiếng Việt 🚀");
         assert!(buf.ends_with("dòng cuối tiếng Việt 🚀"));
         assert!(buf.len() < 2048);
+    }
+
+    #[test]
+    fn test_cancelled_launch_records_stopped_not_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path()).unwrap());
+        let network = Arc::new(Network::new(Arc::clone(&store)));
+        let fingerprints = Arc::new(FingerprintService::new(Arc::clone(&store)).unwrap());
+        let runtime = Runtime::new(Arc::clone(&store), network, fingerprints);
+
+        let id = "a".repeat(32);
+        store.put("profiles", json!({"id": id, "name": "CancelTest", "os": "windows"})).unwrap();
+        {
+            let mut session = ProfileSession::new_starting();
+            session.finish_stop();
+            session.stopping = false;
+            runtime.sessions.lock().insert(id.clone(), session);
+        }
+
+        let err = runtime.record_launch_failure(&id, anyhow!(LAUNCH_CANCELLED_MSG));
+        assert_eq!(err.to_string(), LAUNCH_CANCELLED_MSG);
+        let statuses = runtime.status().unwrap();
+        assert_eq!(statuses[&id]["state"], "stopped");
+        assert_eq!(statuses[&id]["error"], "");
+        let logs = store.logs().unwrap();
+        assert!(
+            logs.iter().all(|row| string(row, "level") != "ERROR"),
+            "cancelled launch must not log ERROR"
+        );
+    }
+
+    #[test]
+    fn test_prepare_chromium_geolocation_addon_and_preferences_toggle() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile_dir = dir.path().join("profile");
+        let browser_dir = profile_dir.join("browser");
+        fs::create_dir_all(&browser_dir).unwrap();
+
+        let addon_dir = prepare_chromium_geolocation_addon(&profile_dir, 35.6762, 139.6503, 25.0).unwrap();
+        let manifest: Value = serde_json::from_str(&fs::read_to_string(addon_dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["manifest_version"], 3);
+        assert_eq!(manifest["content_scripts"][0]["world"], "MAIN");
+        assert_eq!(manifest["content_scripts"][0]["run_at"], "document_start");
+        let script = fs::read_to_string(addon_dir.join("geo.js")).unwrap();
+        assert!(script.contains("35.6762"));
+        assert!(script.contains("139.6503"));
+        assert!(script.contains("Geolocation.prototype"));
+        assert!(script.contains("Permissions.prototype"));
+
+        prepare_chromium_preferences_with_options(&browser_dir, true, true).unwrap();
+        let prefs1: Value = serde_json::from_str(
+            &fs::read_to_string(browser_dir.join("Default/Preferences")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prefs1["profile"]["default_content_setting_values"]["geolocation"], 2);
+        assert_eq!(prefs1["bookmark_bar"]["show_on_all_tabs"], true);
+
+        prepare_chromium_preferences_with_options(&browser_dir, false, false).unwrap();
+        let prefs2: Value = serde_json::from_str(
+            &fs::read_to_string(browser_dir.join("Default/Preferences")).unwrap(),
+        )
+        .unwrap();
+        assert!(prefs2["profile"]["default_content_setting_values"].get("geolocation").is_none());
     }
 }

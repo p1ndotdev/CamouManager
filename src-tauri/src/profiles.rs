@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, sync::Arc};
-use crate::{engine::{engine_from_version_id, engine_of, engine_title, normalize_engine, strip_engine_prefix, ENGINE_CAMOUCAT}, files::{copy_tree, extract_zip, reject_link}, fingerprints::FingerprintService, network::Network, runtime::Runtime, store::{new_id, require_str, safe_component, string, utcnow, Store}};
+use crate::{engine::{engine_from_version_id, engine_of, engine_title, normalize_engine, strip_engine_prefix, ENGINE_CAMOUCAT}, files::{copy_tree, copy_tree_filtered, reject_link}, fingerprints::FingerprintService, network::Network, runtime::Runtime, store::{new_id, require_str, safe_component, string, utcnow, Store}};
 
 pub struct Profiles {
     store: Arc<Store>,
@@ -54,7 +54,7 @@ fn extension_identity(manifest: &Value) -> Result<&str> {
 
 fn validate_profile_schema(data: &Value, current: Option<&Value>) -> Result<Value> {
     let obj = data.as_object().ok_or_else(|| anyhow!("Dữ liệu hồ sơ phải là object"))?;
-    let mut record = current.cloned().unwrap_or_else(|| json!({"name":"", "group":"", "tags":[], "note":"", "engine":ENGINE_CAMOUCAT, "browser_version":"", "os":"windows", "search_engine":"", "location":{}, "startup_urls":[], "bookmarks":[], "extensions":[], "fingerprint_meta":{}}));
+    let mut record = current.cloned().unwrap_or_else(|| json!({"name":"", "group":"", "tags":[], "note":"", "engine":ENGINE_CAMOUCAT, "browser_version":"", "os":"windows", "search_engine":"", "location":{}, "startup_urls":[], "bookmarks":[], "extensions":[], "disabled_shared_extensions":[], "fingerprint_meta":{}}));
     for key in ["name", "group", "note", "browser_version", "os", "proxy_id", "search_engine"] {
         if let Some(v) = obj.get(key) { record[key] = json!(v.as_str().ok_or_else(|| anyhow!("'{key}' phải là chuỗi"))?.trim()); }
     }
@@ -87,6 +87,21 @@ fn validate_profile_schema(data: &Value, current: Option<&Value>) -> Result<Valu
         let extensions = strings(data, "extensions")?;
         for path in &extensions { extension_path(path)?; }
         record["extensions"] = json!(extensions);
+    }
+    if obj.contains_key("disabled_shared_extensions") {
+        let disabled_raw = strings(data, "disabled_shared_extensions")?;
+        let mut cleaned = BTreeSet::new();
+        for ext_id in disabled_raw {
+            let trimmed = ext_id.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            safe_component(trimmed)?;
+            cleaned.insert(trimmed.to_owned());
+        }
+        record["disabled_shared_extensions"] = json!(cleaned);
+    } else if record.get("disabled_shared_extensions").is_none() {
+        record["disabled_shared_extensions"] = json!([]);
     }
     if let Some(v) = obj.get("fingerprint") {
         if !v.is_object() {
@@ -260,7 +275,12 @@ impl Profiles {
         if record.get("proxy_id").is_none() {
             record["proxy_id"] = if settings["auto_assign_proxy"].as_bool().unwrap_or(false) { json!(self.auto_proxy()?) } else {
                 let default = string(&settings,"default_proxy_id");
-                json!(if !default.is_empty() && self.store.get("proxies", default)?.is_some() { default } else { "" })
+                let default_enabled = !default.is_empty()
+                    && self
+                        .store
+                        .get("proxies", default)?
+                        .is_some_and(|p| p.get("enabled").and_then(Value::as_bool).unwrap_or(true));
+                json!(if default_enabled { default } else { "" })
             };
         }
         let loc = &record["location"];
@@ -289,7 +309,11 @@ impl Profiles {
             || old["fingerprint_meta"]["use_preset"].as_bool().unwrap_or(false) != record["fingerprint_meta"]["use_preset"].as_bool().unwrap_or(false)
             || string(&old["fingerprint_meta"], "screen") != string(&record["fingerprint_meta"], "screen");
 
-        if !needs_regen && data.get("location").is_some() && string(&old,"proxy_id") == string(&record,"proxy_id") {
+        if !needs_regen
+            && data.get("location").is_some()
+            && old["location"] != record["location"]
+            && string(&old,"proxy_id") == string(&record,"proxy_id")
+        {
             let location = record["location"].clone();
             let exe_path = self.installed_exe_path(string(&record, "browser_version"))?;
             self.fingerprints.apply_location_for_engine(
@@ -328,18 +352,18 @@ impl Profiles {
         record.as_object_mut().unwrap().remove("updated_at");
         let result = (|| {
             self.directories(&new)?;
-            for folder in if full { &["browser","addons"][..] } else { &["addons"][..] } {
-                if source.join(folder).exists() { copy_tree(&source.join(folder), &target.join(folder))?; }
+            if full && source.join("browser").exists() {
+                copy_tree_filtered(
+                    &source.join("browser"),
+                    &target.join("browser"),
+                    &crate::backups::is_skipped_browser_dir,
+                    &crate::backups::is_browser_lock_file,
+                )?;
             }
-            if full {
-                for lock in [
-                    "parent.lock", "lock", ".parentlock", ".startup-incomplete",
-                    "SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile",
-                ] {
-                    let path = target.join("browser").join(lock);
-                    if path.exists() { let _ = fs::remove_file(path); }
-                }
-            } else {
+            if source.join("addons").exists() {
+                copy_tree(&source.join("addons"), &target.join("addons"))?;
+            }
+            if !full {
                 record["fingerprint"] = self.fingerprints.generate(&record)?;
                 record["fingerprint_meta"]["generated_at"] = json!(utcnow());
                 record["fingerprint_meta"]["duplicated_from"] = json!(id);
@@ -351,13 +375,39 @@ impl Profiles {
     }
     pub fn delete_many(&self, ids: &[String]) -> Result<()> {
         let _guard = self.store.operation.lock();
-        let targets = ids.iter().collect::<BTreeSet<_>>();
-        for id in &targets { self.closed(id)?; reject_link(&self.store.profile_dir(id)?)?; }
-        for id in targets {
-            let path = self.store.profile_dir(id)?;
-            if path.exists() { fs::remove_dir_all(&path).context("Không thể xóa dữ liệu hồ sơ")?; }
-            self.store.delete("profiles", id)?;
+        let targets: Vec<String> = ids.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect();
+        if targets.is_empty() {
+            return Ok(());
         }
+        for id in &targets {
+            self.closed(id)?;
+            reject_link(&self.store.profile_dir(id)?)?;
+        }
+        let stage_dir = self.store.profiles_dir.join(format!("_delete_stage_{}", new_id()));
+        fs::create_dir_all(&stage_dir).context("Không thể tạo thư mục tạm khi xóa hồ sơ")?;
+        let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for id in &targets {
+            let path = self.store.profile_dir(id)?;
+            if path.exists() {
+                let dst = stage_dir.join(id);
+                if let Err(err) = fs::rename(&path, &dst) {
+                    for (orig, tmp) in staged.into_iter().rev() {
+                        let _ = fs::rename(&tmp, &orig);
+                    }
+                    let _ = fs::remove_dir_all(&stage_dir);
+                    return Err(err).context("Không thể xóa dữ liệu hồ sơ");
+                }
+                staged.push((path, dst));
+            }
+        }
+        if let Err(err) = self.store.delete_many("profiles", &targets) {
+            for (orig, tmp) in staged.into_iter().rev() {
+                let _ = fs::rename(&tmp, &orig);
+            }
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(err);
+        }
+        let _ = fs::remove_dir_all(&stage_dir);
         Ok(())
     }
     pub fn set_many(&self, ids: &[String], key: &str, value: Value) -> Result<()> {
@@ -441,16 +491,7 @@ impl Profiles {
         let profile = self.store.profile_dir(id)?;
         self.directories(id)?;
         let stage = tempfile::Builder::new().prefix(".addon-stage-").tempdir_in(&profile)?;
-        let unpacked = stage.path().join("unpacked");
-        if source.is_file() {
-            extract_zip(fs::File::open(source)?, &unpacked, 100 * 1024 * 1024, None)?;
-        } else if source.is_dir() { copy_tree(source, &unpacked)?; }
-        else { bail!("Nguồn extension không tồn tại"); }
-        let root = if unpacked.join("manifest.json").is_file() { unpacked.clone() } else {
-            let candidates = fs::read_dir(&unpacked)?.map(|entry| entry.map(|e| e.path())).collect::<std::io::Result<Vec<_>>>()?;
-            candidates.into_iter().find(|p| p.is_dir() && p.join("manifest.json").is_file()).ok_or_else(|| anyhow!("Không tìm thấy manifest.json của extension"))?
-        };
-        reject_link(&root)?;
+        let root = crate::extensions::unpack_extension_source(source, stage.path(), engine_of(&record))?;
         let manifest_path = root.join("manifest.json");
         reject_link(&manifest_path)?;
         if fs::metadata(&manifest_path)?.len() > 1024 * 1024 { bail!("Manifest extension quá lớn"); }
@@ -628,5 +669,71 @@ mod tests {
             "search_engine": "Google"
         })).unwrap();
         assert_eq!(updated["search_engine"], "Google");
+    }
+
+    #[test]
+    fn update_unchanged_location_disabled_default_proxy_filtered_clone_and_atomic_delete() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(temp.path()).unwrap());
+        let network = Arc::new(Network::new(store.clone()));
+        let fingerprints = Arc::new(FingerprintService::new(store.clone()).unwrap());
+        let runtime = Arc::new(Runtime::new(store.clone(), network.clone(), fingerprints.clone()));
+        let profiles = Profiles::new(store.clone(), runtime, network.clone(), fingerprints);
+
+        // 1. save_settings rejects invalid default_startup_url and normalizes valid host
+        assert!(store.save_settings(json!({"default_startup_url": "javascript:alert(1)"})).is_err());
+        let saved_settings = store.save_settings(json!({"default_startup_url": "example.com"})).unwrap();
+        assert_eq!(saved_settings["default_startup_url"], "https://example.com");
+
+        // 2. Disabled default_proxy_id is NOT assigned to newly created profiles
+        let disabled_px = network.save(json!({
+            "name": "DisabledProxy",
+            "server": "http://127.0.0.1:8888",
+            "enabled": false
+        })).unwrap();
+        store.save_settings(json!({"default_proxy_id": disabled_px["id"]})).unwrap();
+
+        let p1 = profiles.create(json!({
+            "name": "Alpha",
+            "engine": "camouwolf",
+            "os": "windows",
+            "location": {"locked": true, "country": "US", "timezone": "America/New_York", "locale": "en-US"}
+        })).unwrap();
+        assert_eq!(p1["proxy_id"], "", "disabled default proxy must not be assigned");
+
+        // 3. Updating with identical location leaves fingerprint byte-identical
+        let p1_id = string(&p1, "id").to_owned();
+        let orig_fp = p1["fingerprint"].clone();
+        let updated = profiles.update(&p1_id, json!({
+            "name": "Alpha Renamed",
+            "location": p1["location"].clone()
+        })).unwrap();
+        assert_eq!(updated["fingerprint"], orig_fp);
+
+        // 4. Full duplicate skips browser caches and case-insensitive LOCK files
+        let bdir = store.profile_dir(&p1_id).unwrap().join("browser");
+        fs::create_dir_all(bdir.join("Default/Cache/Cache_Data")).unwrap();
+        fs::write(bdir.join("Default/Cache/Cache_Data/f_001"), b"cache").unwrap();
+        fs::write(bdir.join("Default/LOCK"), b"lock").unwrap();
+        fs::write(bdir.join("Default/Cookies"), b"keep-cookies").unwrap();
+
+        let cloned = profiles.duplicate(&p1_id, true, "Alpha Clone").unwrap();
+        let clone_id = string(&cloned, "id").to_owned();
+        let clone_bdir = store.profile_dir(&clone_id).unwrap().join("browser");
+        assert_eq!(fs::read(clone_bdir.join("Default/Cookies")).unwrap(), b"keep-cookies");
+        assert!(!clone_bdir.join("Default/Cache").exists());
+        assert!(!clone_bdir.join("Default/LOCK").exists());
+
+        // 5. Atomic delete_many removes all DB rows and directories cleanly without leftover staging
+        profiles.delete_many(&[p1_id.clone(), clone_id.clone()]).unwrap();
+        assert!(store.get("profiles", &p1_id).unwrap().is_none());
+        assert!(store.get("profiles", &clone_id).unwrap().is_none());
+        assert!(!store.profile_dir(&p1_id).unwrap().exists());
+        assert!(!store.profile_dir(&clone_id).unwrap().exists());
+        let has_stage = fs::read_dir(&store.profiles_dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("_delete_stage_"));
+        assert!(!has_stage, "no leftover _delete_stage_* directory should remain");
     }
 }

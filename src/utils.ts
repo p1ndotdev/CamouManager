@@ -59,3 +59,36 @@ export function extractGroupsAndTags(
   const tags = Array.from(tagSet).sort((a, b) => a.localeCompare(b, locale));
   return { groups, tags };
 }
+
+const ALLOWED_BROWSER_SCHEMES = new Set([
+  'http:',
+  'https:',
+  'about:',
+  'file:',
+  'ws:',
+  'wss:',
+  'data:',
+  'blob:',
+]);
+const BARE_SCHEME_PREFIXES = ['about:', 'data:', 'blob:', 'file:'];
+
+export function validateBrowserUrl(
+  raw: string,
+): { ok: true; value: string } | { ok: false; reason: 'empty' | 'prefix' | 'invalid' | 'scheme' } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, reason: 'empty' };
+  if (trimmed.startsWith('-')) return { ok: false, reason: 'prefix' };
+  const candidate =
+    !trimmed.includes('://') && !BARE_SCHEME_PREFIXES.some((p) => trimmed.startsWith(p))
+      ? `https://${trimmed}`
+      : trimmed;
+  try {
+    const parsed = new URL(candidate);
+    if (!ALLOWED_BROWSER_SCHEMES.has(parsed.protocol.toLowerCase())) {
+      return { ok: false, reason: 'scheme' };
+    }
+    return { ok: true, value: candidate };
+  } catch {
+    return { ok: false, reason: 'invalid' };
+  }
+}

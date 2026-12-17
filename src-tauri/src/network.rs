@@ -714,14 +714,21 @@ impl Network {
             }
         }
 
-        // Persist last_check on saved proxy
-        if !proxy_id.is_empty() {
+        // Persist last_check on saved proxy only when testing the stored credentials/server
+        // (skip persistence when testing unsaved form edits).
+        let allow_persist = proxy.get("persist").and_then(Value::as_bool).unwrap_or(true);
+        if allow_persist && !proxy_id.is_empty() {
             let _guard = self.store.operation.lock();
             if let Some(mut stored) = self.store.get("proxies", &proxy_id)? {
-                if let Some(map) = stored.as_object_mut() {
-                    map.insert("last_check".into(), last_check.clone());
+                let matches_stored = string(&resolved, "server") == string(&stored, "server")
+                    && string(&resolved, "username") == string(&stored, "username")
+                    && string(&resolved, "password") == string(&stored, "password");
+                if matches_stored {
+                    if let Some(map) = stored.as_object_mut() {
+                        map.insert("last_check".into(), last_check.clone());
+                    }
+                    self.store.put("proxies", stored)?;
                 }
-                self.store.put("proxies", stored)?;
             }
         }
 

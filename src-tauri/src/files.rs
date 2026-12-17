@@ -16,6 +16,28 @@ pub fn reject_link(path: &Path) -> Result<()> {
 }
 
 pub fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    copy_tree_filtered(from, to, &|_, _| false, &|_| false)
+}
+
+pub fn copy_tree_filtered<FD, FF>(from: &Path, to: &Path, skip_dir: &FD, skip_file: &FF) -> Result<()>
+where
+    FD: Fn(&str, &str) -> bool,
+    FF: Fn(&str) -> bool,
+{
+    copy_tree_filtered_inner(from, from, to, skip_dir, skip_file)
+}
+
+fn copy_tree_filtered_inner<FD, FF>(
+    root: &Path,
+    from: &Path,
+    to: &Path,
+    skip_dir: &FD,
+    skip_file: &FF,
+) -> Result<()>
+where
+    FD: Fn(&str, &str) -> bool,
+    FF: Fn(&str) -> bool,
+{
     reject_link(from)?;
     reject_link(to)?;
     let metadata = fs::metadata(from)?;
@@ -23,7 +45,27 @@ pub fn copy_tree(from: &Path, to: &Path) -> Result<()> {
         fs::create_dir_all(to)?;
         for child in fs::read_dir(from)? {
             let child = child?;
-            copy_tree(&child.path(), &to.join(child.file_name()))?;
+            let child_path = child.path();
+            reject_link(&child_path)?;
+            let name = child.file_name().to_string_lossy().into_owned();
+            let file_type = child.file_type()?;
+            if file_type.is_dir() {
+                let rel_posix = child_path
+                    .strip_prefix(root)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| name.clone());
+                if skip_dir(&rel_posix, &name) {
+                    continue;
+                }
+                copy_tree_filtered_inner(root, &child_path, &to.join(child.file_name()), skip_dir, skip_file)?;
+            } else if file_type.is_file() {
+                if skip_file(&name) {
+                    continue;
+                }
+                copy_tree_filtered_inner(root, &child_path, &to.join(child.file_name()), skip_dir, skip_file)?;
+            } else {
+                bail!("Loại file không được hỗ trợ: {}", child_path.display());
+            }
         }
     } else if metadata.is_file() {
         if let Some(parent) = to.parent() { fs::create_dir_all(parent)?; }

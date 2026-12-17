@@ -24,6 +24,7 @@ import {
   formatDisplayPath,
   formatVersionLabel,
   maskServerString,
+  validateBrowserUrl,
 } from './utils';
 
 type TabKey = 'versions' | 'limits' | 'diagnostics';
@@ -62,15 +63,17 @@ export default function Settings({
   const installation = propInstallation !== undefined ? propInstallation : snapshot.installation ?? null;
 
   // Tab 2: Runtime Limits & Defaults state
-  const [maxRunning, setMaxRunning] = useState<number>(snapshot.settings?.max_running ?? 4);
+  const [maxRunningInput, setMaxRunningInput] = useState<string>(
+    String(snapshot.settings?.max_running ?? 4)
+  );
   const [defaultEngine, setDefaultEngine] = useState<BrowserEngine>(
     snapshot.settings?.default_engine || 'camoucat'
   );
   const [autoCheckUpdates, setAutoCheckUpdates] = useState<boolean>(
     snapshot.settings?.auto_check_updates ?? true
   );
-  const [updateCheckHours, setUpdateCheckHours] = useState<number>(
-    snapshot.settings?.update_check_hours ?? 24
+  const [updateCheckHoursInput, setUpdateCheckHoursInput] = useState<string>(
+    String(snapshot.settings?.update_check_hours ?? 24)
   );
   const [autoDownloadUpdates, setAutoDownloadUpdates] = useState<boolean>(
     snapshot.settings?.auto_download_updates ?? false
@@ -102,7 +105,7 @@ export default function Settings({
     }
     if (settingsDirtyRef.current) return;
     if (snapshot.settings.max_running !== undefined) {
-      setMaxRunning(snapshot.settings.max_running);
+      setMaxRunningInput(String(snapshot.settings.max_running));
     }
     if (snapshot.settings.default_engine !== undefined) {
       setDefaultEngine(snapshot.settings.default_engine || 'camoucat');
@@ -111,7 +114,7 @@ export default function Settings({
       setAutoCheckUpdates(snapshot.settings.auto_check_updates);
     }
     if (snapshot.settings.update_check_hours !== undefined) {
-      setUpdateCheckHours(snapshot.settings.update_check_hours);
+      setUpdateCheckHoursInput(String(snapshot.settings.update_check_hours));
     }
     if (snapshot.settings.auto_download_updates !== undefined) {
       setAutoDownloadUpdates(snapshot.settings.auto_download_updates);
@@ -225,19 +228,19 @@ export default function Settings({
   };
 
   const fetchAvailableForEngine = useCallback(
-    async (targetEngine: EngineFilter, checkUpdatesFirst: boolean) => {
+    async (targetEngine: EngineFilter, showToast: boolean) => {
       const reqId = ++availReqRef.current;
       setCheckingUpdates(true);
       try {
-        if (checkUpdatesFirst) {
-          await request('versions.check_updates', { engine: targetEngine }).catch(() => null);
-        }
         const releases = await request<Version[]>('versions.available', { engine: targetEngine });
         if (reqId !== availReqRef.current) return;
         setHasCheckedUpdates(true);
         const list = releases || [];
         setAvailableVersions(list);
-        if (checkUpdatesFirst) {
+        setSelectedAvailableId((prev) =>
+          prev && list.some((v) => (v.id || v.name) === prev) ? prev : null
+        );
+        if (showToast) {
           if (list.length === 0) {
             onMessage(
               t(
@@ -297,6 +300,16 @@ export default function Settings({
         t(
           'Vui lòng chọn một phiên bản từ bảng khả dụng để cài đặt.',
           'Please select a version from the available list to install.'
+        ),
+        'warning'
+      );
+      return;
+    }
+    if (!selectedRelease.sha256) {
+      onMessage(
+        t(
+          'Bản phát hành này chưa có mã kiểm tra SHA-256 hợp lệ nên không thể cài đặt tự động.',
+          'This release does not provide a valid SHA-256 checksum and cannot be installed automatically.'
         ),
         'warning'
       );
@@ -396,23 +409,50 @@ export default function Settings({
     }
   };
 
+  const parseClampedInt = (raw: string, min: number, max: number, fallback: number): number => {
+    const parsed = parseInt(raw.trim(), 10);
+    if (Number.isNaN(parsed)) return fallback;
+    return Math.min(max, Math.max(min, parsed));
+  };
+
   // Handle saving runtime & proxy settings
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (savingSettings) return;
+    const clampedMaxRunning = parseClampedInt(maxRunningInput, 1, 64, 4);
+    const clampedUpdateHours = parseClampedInt(updateCheckHoursInput, 1, 168, 24);
+    setMaxRunningInput(String(clampedMaxRunning));
+    setUpdateCheckHoursInput(String(clampedUpdateHours));
+
+    const trimmedStartupUrl = defaultStartupUrl.trim();
+    let validatedStartupUrl = '';
+    if (trimmedStartupUrl) {
+      const check = validateBrowserUrl(trimmedStartupUrl);
+      if (!check.ok) {
+        onMessage(
+          check.reason === 'scheme'
+            ? t(`Giao thức URL không được hỗ trợ: ${trimmedStartupUrl}`, `Unsupported URL scheme: ${trimmedStartupUrl}`)
+            : t(`Trang khởi động mặc định không hợp lệ: ${trimmedStartupUrl}`, `Invalid default startup URL: ${trimmedStartupUrl}`),
+          'warning'
+        );
+        return;
+      }
+      validatedStartupUrl = check.value;
+    }
+
     setSavingSettings(true);
     try {
       await request('settings.save', {
         data: {
-          max_running: maxRunning,
+          max_running: clampedMaxRunning,
           default_engine: defaultEngine,
           auto_check_updates: autoCheckUpdates,
-          update_check_hours: updateCheckHours,
+          update_check_hours: clampedUpdateHours,
           auto_download_updates: autoDownloadUpdates,
           auto_update_app: autoUpdateApp,
           default_proxy_id: defaultProxyId,
           auto_assign_proxy: autoAssignProxy,
-          default_startup_url: defaultStartupUrl.trim(),
+          default_startup_url: validatedStartupUrl,
           default_search_engine: defaultSearchEngine.trim(),
         },
       });
@@ -431,6 +471,8 @@ export default function Settings({
 
   // Handle exporting diagnostic logs
   const handleExportLogs = async () => {
+    if (exportingLogs) return;
+    setExportingLogs(true);
     try {
       const path = await savePath({
         defaultPath: 'camoumanager_logs.txt',
@@ -441,7 +483,6 @@ export default function Settings({
       });
       if (!path) return;
 
-      setExportingLogs(true);
       await request('logs.export', { path });
       onMessage(
         t(`Đã xuất file nhật ký thành công tại: ${formatDisplayPath(path)}`, `Logs exported successfully to: ${formatDisplayPath(path)}`),
@@ -506,6 +547,13 @@ export default function Settings({
   const installedVersionIds = useMemo(() => {
     return new Set((snapshot.versions || []).map((v) => v.id));
   }, [snapshot.versions]);
+
+  const selectedAvailableRelease = useMemo(() => {
+    if (!selectedAvailableId) return null;
+    return availableVersions.find((v) => (v.id || v.name) === selectedAvailableId) || null;
+  }, [availableVersions, selectedAvailableId]);
+
+  const selectedMissingSha = Boolean(selectedAvailableRelease && !selectedAvailableRelease.sha256);
 
   // Fingerprint presets summary
   const totalPresets = useMemo(() => {
@@ -650,9 +698,7 @@ export default function Settings({
         render: (v) => {
           const verId = v.id || v.name;
           const verLabel = formatVersionLabel(v.tag || verId) || verId;
-          const isInstalled =
-            installedVersionIds.has(verId) ||
-            (typeof v.tag === 'string' && installedVersionIds.has(v.tag));
+          const isInstalled = installedVersionIds.has(verId);
           return (
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, overflow: 'hidden' }}>
               <strong
@@ -671,6 +717,15 @@ export default function Settings({
                   style={{ fontSize: 10, background: 'rgba(237, 118, 58, 0.2)', color: '#ed763a' }}
                 >
                   {t('Thử nghiệm', 'Pre-release')}
+                </span>
+              ) : null}
+              {!v.sha256 ? (
+                <span
+                  className="cm-pill-counter"
+                  style={{ fontSize: 10, background: 'rgba(239, 68, 68, 0.16)', color: 'var(--danger)' }}
+                  title={t('Thiếu mã kiểm tra SHA-256 trên GitHub Release', 'Missing SHA-256 checksum on GitHub Release')}
+                >
+                  {t('Thiếu SHA-256', 'No SHA-256')}
                 </span>
               ) : null}
             </div>
@@ -752,6 +807,44 @@ export default function Settings({
 
   const appUpdateError = snapshot.app_update?.error;
   const appUpdateState = snapshot.app_update?.state;
+  const appUpdateBusy =
+    updatingApp || appUpdateState === 'checking' || appUpdateState === 'downloading';
+
+  const runAppUpdateCheck = async () => {
+    setUpdatingApp(true);
+    try {
+      const res = await request<{ current_version: string; latest_version: string; state: string; error?: string }>(
+        'app.update'
+      );
+      await onRefresh();
+      if (res.state === 'ready') {
+        onMessage(
+          t(
+            `Đã tải và cài đặt CamouManager ${res.latest_version}. Tắt và mở lại ứng dụng để hoàn tất cập nhật.`,
+            `Downloaded and installed CamouManager ${res.latest_version}. Close and reopen the app to finish updating.`
+          ),
+          'info'
+        );
+      } else if (res.state === 'error' && res.error) {
+        onMessage(`${t('Lỗi cập nhật ứng dụng: ', 'App update failed: ')}${res.error}`, 'error');
+      } else {
+        onMessage(
+          t(
+            `CamouManager đã ở phiên bản mới nhất (v${res.current_version}).`,
+            `CamouManager is already up to date (v${res.current_version}).`
+          ),
+          'info'
+        );
+      }
+    } catch (err) {
+      onMessage(
+        `${t('Lỗi cập nhật ứng dụng: ', 'App update failed: ')}${err instanceof Error ? err.message : String(err)}`,
+        'error'
+      );
+    } finally {
+      setUpdatingApp(false);
+    }
+  };
 
   return (
     <div className="cm-page">
@@ -812,11 +905,21 @@ export default function Settings({
                 <div style={{ color: 'var(--danger)', marginTop: 2 }}>{appUpdateError}</div>
               ) : null}
             </div>
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13, cursor: 'pointer' }}>
+            <label
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                fontSize: 13,
+                cursor: appUpdateBusy ? 'not-allowed' : 'pointer',
+                opacity: appUpdateBusy ? 0.65 : 1,
+              }}
+            >
               <input
                 type="checkbox"
                 className="cm-checkbox"
                 checked={autoUpdateApp}
+                disabled={appUpdateBusy}
                 onChange={async (e) => {
                   const prevVal = autoUpdateApp;
                   const nextVal = e.target.checked;
@@ -833,18 +936,7 @@ export default function Settings({
                     return;
                   }
                   if (nextVal && appUpdateState !== 'ready') {
-                    setUpdatingApp(true);
-                    try {
-                      await request('app.update');
-                      await onRefresh();
-                    } catch (err) {
-                      onMessage(
-                        `${t('Lỗi cập nhật ứng dụng: ', 'App update failed: ')}${err instanceof Error ? err.message : String(err)}`,
-                        'error'
-                      );
-                    } finally {
-                      setUpdatingApp(false);
-                    }
+                    await runAppUpdateCheck();
                   }
                 }}
               />
@@ -852,48 +944,9 @@ export default function Settings({
             </label>
             <Button
               variant="primary"
-              loading={updatingApp || appUpdateState === 'checking' || appUpdateState === 'downloading'}
-              disabled={
-                updatingApp ||
-                appUpdateState === 'checking' ||
-                appUpdateState === 'downloading' ||
-                appUpdateState === 'ready'
-              }
-              onClick={async () => {
-                setUpdatingApp(true);
-                try {
-                  const res = await request<{ current_version: string; latest_version: string; state: string; error?: string }>(
-                    'app.update'
-                  );
-                  await onRefresh();
-                  if (res.state === 'ready') {
-                    onMessage(
-                      t(
-                        `Đã tải và cài đặt CamouManager ${res.latest_version}. Tắt và mở lại ứng dụng để hoàn tất cập nhật.`,
-                        `Downloaded and installed CamouManager ${res.latest_version}. Close and reopen the app to finish updating.`
-                      ),
-                      'info'
-                    );
-                  } else if (res.state === 'error' && res.error) {
-                    onMessage(`${t('Lỗi cập nhật ứng dụng: ', 'App update failed: ')}${res.error}`, 'error');
-                  } else {
-                    onMessage(
-                      t(
-                        `CamouManager đã ở phiên bản mới nhất (v${res.current_version}).`,
-                        `CamouManager is already up to date (v${res.current_version}).`
-                      ),
-                      'info'
-                    );
-                  }
-                } catch (err) {
-                  onMessage(
-                    `${t('Lỗi cập nhật ứng dụng: ', 'App update failed: ')}${err instanceof Error ? err.message : String(err)}`,
-                    'error'
-                  );
-                } finally {
-                  setUpdatingApp(false);
-                }
-              }}
+              loading={appUpdateBusy}
+              disabled={appUpdateBusy || appUpdateState === 'ready'}
+              onClick={runAppUpdateCheck}
             >
               {appUpdateState === 'ready'
                 ? t('Đã cài đặt (Chờ mở lại)', 'Installed (Restart to apply)')
@@ -905,9 +958,11 @@ export default function Settings({
 
       {/* Tabs Bar */}
       <div style={{ padding: '12px 20px 0 20px', borderBottom: '1px solid var(--border)', backgroundColor: 'var(--bg-main)' }}>
-        <div className="cm-tabs" style={{ marginBottom: 0 }}>
+        <div className="cm-tabs" role="tablist" aria-label={t('Mục cài đặt', 'Settings tabs')} style={{ marginBottom: 0 }}>
           <button
             type="button"
+            role="tab"
+            aria-selected={activeTab === 'versions'}
             className={`cm-tab ${activeTab === 'versions' ? 'cm-tab-active' : ''}`}
             onClick={() => setActiveTab('versions')}
           >
@@ -915,6 +970,8 @@ export default function Settings({
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={activeTab === 'limits'}
             className={`cm-tab ${activeTab === 'limits' ? 'cm-tab-active' : ''}`}
             onClick={() => setActiveTab('limits')}
           >
@@ -922,6 +979,8 @@ export default function Settings({
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={activeTab === 'diagnostics'}
             className={`cm-tab ${activeTab === 'diagnostics' ? 'cm-tab-active' : ''}`}
             onClick={() => setActiveTab('diagnostics')}
           >
@@ -954,7 +1013,7 @@ export default function Settings({
                     className={`cm-tab ${engineFilter === eng ? 'cm-tab-active' : ''}`}
                     onClick={() => handleEngineTabSelect(eng)}
                   >
-                    {eng === 'all' ? t('Tất cả Engine', 'All') : engineLabel(eng)}
+                    {eng === 'all' ? t('Tất cả Engine', 'All engines') : engineLabel(eng)}
                   </button>
                 ))}
               </div>
@@ -1098,7 +1157,12 @@ export default function Settings({
                   <Button
                     variant="primary"
                     loading={installingVersionId !== null && !isBackendActive}
-                    disabled={isBackendActive || installingVersionId !== null || !selectedAvailableId}
+                    disabled={isBackendActive || installingVersionId !== null || !selectedAvailableId || selectedMissingSha}
+                    title={
+                      selectedMissingSha
+                        ? t('Bản phát hành này thiếu SHA-256 hợp lệ.', 'This release is missing a valid SHA-256 checksum.')
+                        : undefined
+                    }
                     onClick={handleInstallVersion}
                   >
                     {isBackendActive || installingVersionId !== null
@@ -1182,12 +1246,15 @@ export default function Settings({
                     max={64}
                     className="cm-input"
                     style={{ width: '100px' }}
-                    aria-label={t('Số profile tối đa chạy đồng thời', 'Maximum concurrent running profiles')}
-                    value={maxRunning}
+                    aria-label={t('Số hồ sơ tối đa chạy đồng thời', 'Maximum concurrent running profiles')}
+                    value={maxRunningInput}
                     onChange={(e) => {
                       settingsDirtyRef.current = true;
-                      setMaxRunning(Math.max(1, parseInt(e.target.value, 10) || 1));
+                      setMaxRunningInput(e.target.value);
                     }}
+                    onBlur={() =>
+                      setMaxRunningInput(String(parseClampedInt(maxRunningInput, 1, 64, 4)))
+                    }
                   />
                 </Field>
 
@@ -1233,7 +1300,7 @@ export default function Settings({
                         setAutoCheckUpdates(e.target.checked);
                       }}
                     />
-                    {t('Tự động kiểm tra bản cập nhật trình duyệt khi khởi động', 'Automatically check for browser updates on startup')}
+                    {t('Tự động kiểm tra bản cập nhật trình duyệt định kỳ', 'Automatically check for browser updates periodically')}
                   </label>
                 </div>
                 <div style={{ marginTop: '12px' }}>
@@ -1248,11 +1315,16 @@ export default function Settings({
                       className="cm-input"
                       style={{ width: '100px' }}
                       aria-label={t('Chu kỳ kiểm tra cập nhật (giờ)', 'Update check interval (hours)')}
-                      value={updateCheckHours}
+                      value={updateCheckHoursInput}
                       onChange={(e) => {
                         settingsDirtyRef.current = true;
-                        setUpdateCheckHours(Math.max(1, parseInt(e.target.value, 10) || 1));
+                        setUpdateCheckHoursInput(e.target.value);
                       }}
+                      onBlur={() =>
+                        setUpdateCheckHoursInput(
+                          String(parseClampedInt(updateCheckHoursInput, 1, 168, 24))
+                        )
+                      }
                     />
                   </Field>
                 </div>
@@ -1339,6 +1411,7 @@ export default function Settings({
                     {(snapshot.proxies || []).map((px) => (
                       <option key={px.id} value={px.id}>
                         {px.name || maskServerString(px.server) || px.id}
+                        {px.enabled === false ? ` [${t('Đang tắt', 'Disabled')}]` : ''}
                       </option>
                     ))}
                   </select>

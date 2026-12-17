@@ -15,7 +15,17 @@ import {
   extractGroupsAndTags,
   formatVersionLabel,
   maskServerString,
+  validateBrowserUrl,
 } from './utils';
+
+const SCREEN_RESOLUTION_PRESETS = [
+  '1920x1080',
+  '1366x768',
+  '1536x864',
+  '1440x900',
+  '1600x900',
+  '2560x1440',
+];
 
 export interface ProfileEditorProps {
   open?: boolean;
@@ -88,6 +98,7 @@ export default function ProfileEditor({
   const [extensions, setExtensions] = useState<string[]>([]);
   const extensionsRef = useRef<string[]>(extensions);
   extensionsRef.current = extensions;
+  const [disabledSharedExtensions, setDisabledSharedExtensions] = useState<string[]>([]);
   const [busyExt, setBusyExt] = useState(false);
 
   const [saving, setSaving] = useState(false);
@@ -133,6 +144,7 @@ export default function ProfileEditor({
     const nextExts = [...(p.extensions || [])];
     extensionsRef.current = nextExts;
     setExtensions(nextExts);
+    setDisabledSharedExtensions([...(p.disabled_shared_extensions || [])]);
   };
 
   useEffect(() => {
@@ -172,6 +184,7 @@ export default function ProfileEditor({
       setNewBmUrl('');
       extensionsRef.current = [];
       setExtensions([]);
+      setDisabledSharedExtensions([]);
       return;
     }
 
@@ -196,7 +209,26 @@ export default function ProfileEditor({
         if (!cancelled) setLoadingFull(false);
       });
 
-    return () => {
+    const matchingSharedExtensions = useMemo(
+    () => (snapshot.shared_extensions || []).filter((ext) => ext.engine === engine),
+    [snapshot.shared_extensions, engine]
+  );
+
+  const activeSharedCount = useMemo(
+    () =>
+      matchingSharedExtensions.filter(
+        (ext) => ext.enabled && !disabledSharedExtensions.includes(ext.id)
+      ).length,
+    [matchingSharedExtensions, disabledSharedExtensions]
+  );
+
+  const toggleProfileSharedExtension = (extId: string) => {
+    setDisabledSharedExtensions((prev) =>
+      prev.includes(extId) ? prev.filter((id) => id !== extId) : [...prev, extId]
+    );
+  };
+
+  return () => {
       cancelled = true;
     };
   }, [open, profile?.id]);
@@ -214,10 +246,12 @@ export default function ProfileEditor({
 
   const isEdit = Boolean(savedProfile?.id);
   const isCamouwolf = engine === 'camouwolf';
+  const savedEngine: BrowserEngine = savedProfile?.engine === 'camouwolf' ? 'camouwolf' : 'camoucat';
+  const engineChanged = Boolean(isEdit && savedProfile && engine !== savedEngine);
   const fingerprintChanged = Boolean(
     isEdit &&
       savedProfile &&
-      (engine !== (savedProfile.engine || 'camoucat') ||
+      (engineChanged ||
         os !== (savedProfile.os || 'windows') ||
         screenResolution !== (savedProfile.fingerprint_meta?.screen || '') ||
         (!isCamouwolf && usePreset !== Boolean(savedProfile.fingerprint_meta?.use_preset)))
@@ -245,7 +279,14 @@ export default function ProfileEditor({
 
   const resolveEffectiveProxyId = (): string => {
     if (proxyMode === 'specific') return selectedProxyId;
-    if (proxyMode === 'default') return snapshot.settings.default_proxy_id || '';
+    if (proxyMode === 'default') {
+      if (!isEdit && snapshot.settings.auto_assign_proxy) {
+        return resolveLeastUsedProxyId();
+      }
+      const defId = snapshot.settings.default_proxy_id || '';
+      const defProxy = defId ? snapshot.proxies.find((px) => px.id === defId) : null;
+      return defProxy && defProxy.enabled !== false ? defId : '';
+    }
     if (proxyMode === 'auto') return resolveLeastUsedProxyId();
     return '';
   };
@@ -265,7 +306,26 @@ export default function ProfileEditor({
 
   const renderProxyMismatchWarning = () => {
     if (!isProxyMismatch || !proxy?.last_check?.country) return null;
-    return (
+    const matchingSharedExtensions = useMemo(
+    () => (snapshot.shared_extensions || []).filter((ext) => ext.engine === engine),
+    [snapshot.shared_extensions, engine]
+  );
+
+  const activeSharedCount = useMemo(
+    () =>
+      matchingSharedExtensions.filter(
+        (ext) => ext.enabled && !disabledSharedExtensions.includes(ext.id)
+      ).length,
+    [matchingSharedExtensions, disabledSharedExtensions]
+  );
+
+  const toggleProfileSharedExtension = (extId: string) => {
+    setDisabledSharedExtensions((prev) =>
+      prev.includes(extId) ? prev.filter((id) => id !== extId) : [...prev, extId]
+    );
+  };
+
+  return (
       <div
         className="cm-banner cm-banner-warning cm-row"
         style={{
@@ -290,10 +350,51 @@ export default function ProfileEditor({
     );
   };
 
+  const urlErrorMessage = (raw: string, reason: 'empty' | 'prefix' | 'invalid' | 'scheme') => {
+    if (reason === 'scheme') {
+      return t(`Giao thức URL không được hỗ trợ: ${raw}`, `Unsupported URL scheme: ${raw}`);
+    }
+    if (reason === 'prefix') {
+      return t(`URL không được bắt đầu bằng dấu '-': ${raw}`, `URL cannot start with '-': ${raw}`);
+    }
+    return t(`URL không hợp lệ: ${raw}`, `Invalid URL: ${raw}`);
+  };
+
+  const handleAddStartupUrl = () => {
+    const raw = newStartupUrl.trim();
+    if (!raw) return;
+    const res = validateBrowserUrl(raw);
+    if (!res.ok) {
+      onMessage(urlErrorMessage(raw, res.reason), 'warning');
+      return;
+    }
+    setStartupUrls((prev) => [...prev, res.value]);
+    setNewStartupUrl('');
+  };
+
+  const handleAddBookmark = () => {
+    const rawUrl = newBmUrl.trim();
+    const rawTitle = newBmTitle.trim();
+    if (!rawUrl) {
+      if (rawTitle) {
+        onMessage(t('Vui lòng nhập URL cho dấu trang.', 'Please enter a URL for the bookmark.'), 'warning');
+      }
+      return;
+    }
+    const res = validateBrowserUrl(rawUrl);
+    if (!res.ok) {
+      onMessage(urlErrorMessage(rawUrl, res.reason), 'warning');
+      return;
+    }
+    setBookmarks((prev) => [...prev, { title: rawTitle || res.value, url: res.value }]);
+    setNewBmTitle('');
+    setNewBmUrl('');
+  };
+
   const buildPayload = (): Record<string, unknown> | null => {
     const cleanName = name.trim();
     if (!cleanName) {
-      onMessage(t('Vui lòng nhập tên cho profile.', 'Please enter a profile name.'), 'warning');
+      onMessage(t('Vui lòng nhập tên cho hồ sơ.', 'Please enter a profile name.'), 'warning');
       setActiveTab('general');
       return null;
     }
@@ -336,18 +437,46 @@ export default function ProfileEditor({
       .map((t) => t.trim())
       .filter(Boolean);
 
-    const pendingStartupUrls = newStartupUrl.trim()
+    const rawStartupUrls = newStartupUrl.trim()
       ? [...startupUrls, newStartupUrl.trim()]
       : [...startupUrls];
+    const pendingStartupUrls: string[] = [];
+    for (const rawUrl of rawStartupUrls) {
+      const res = validateBrowserUrl(rawUrl);
+      if (!res.ok) {
+        onMessage(urlErrorMessage(rawUrl, res.reason), 'warning');
+        setActiveTab('startup');
+        return null;
+      }
+      pendingStartupUrls.push(res.value);
+    }
 
-    const pendingBookmarks =
-      newBmTitle.trim() && newBmUrl.trim()
-        ? [...bookmarks, { title: newBmTitle.trim(), url: newBmUrl.trim() }]
-        : [...bookmarks];
+    if (newBmTitle.trim() && !newBmUrl.trim()) {
+      onMessage(
+        t('Bạn đã nhập tiêu đề dấu trang nhưng chưa nhập URL. Vui lòng nhập URL hoặc xóa tiêu đề.', 'You entered a bookmark title without a URL. Please enter a URL or clear the title.'),
+        'warning'
+      );
+      setActiveTab('startup');
+      return null;
+    }
+
+    const rawBookmarks = newBmUrl.trim()
+      ? [...bookmarks, { title: newBmTitle.trim(), url: newBmUrl.trim() }]
+      : [...bookmarks];
+    const pendingBookmarks: { title: string; url: string }[] = [];
+    for (const bm of rawBookmarks) {
+      const res = validateBrowserUrl(bm.url);
+      if (!res.ok) {
+        onMessage(urlErrorMessage(bm.url, res.reason), 'warning');
+        setActiveTab('startup');
+        return null;
+      }
+      pendingBookmarks.push({ title: bm.title.trim() || res.value, url: res.value });
+    }
 
     const meta = {
       ...(savedProfile?.fingerprint_meta || {}),
-      use_preset: usePreset,
+      ...(isCamouwolf ? {} : { use_preset: usePreset }),
       screen: screenResolution,
     };
 
@@ -360,7 +489,7 @@ export default function ProfileEditor({
       note: note.trim(),
       os: effectiveOs,
       browser_version: browserVersion,
-      search_engine: searchEngine.trim(),
+      ...(isCamouwolf ? {} : { search_engine: searchEngine.trim() }),
       location: {
         ip: locIp.trim(),
         country: locCountry.trim(),
@@ -373,6 +502,7 @@ export default function ProfileEditor({
       startup_urls: pendingStartupUrls,
       bookmarks: pendingBookmarks,
       extensions: extensionsRef.current,
+      disabled_shared_extensions: disabledSharedExtensions,
       fingerprint_meta: meta,
     };
 
@@ -490,7 +620,7 @@ export default function ProfileEditor({
               filters: [
                 {
                   name: t('Tệp nén tiện ích', 'Extension Archive'),
-                  extensions: engine === 'camouwolf' ? ['zip'] : ['xpi', 'zip'],
+                  extensions: engine === 'camouwolf' ? ['zip', 'crx'] : ['xpi', 'zip'],
                 },
               ],
             }
@@ -560,6 +690,25 @@ export default function ProfileEditor({
     } finally {
       setBusyExt(false);
     }
+  };
+
+  const matchingSharedExtensions = useMemo(
+    () => (snapshot.shared_extensions || []).filter((ext) => ext.engine === engine),
+    [snapshot.shared_extensions, engine]
+  );
+
+  const activeSharedCount = useMemo(
+    () =>
+      matchingSharedExtensions.filter(
+        (ext) => ext.enabled && !disabledSharedExtensions.includes(ext.id)
+      ).length,
+    [matchingSharedExtensions, disabledSharedExtensions]
+  );
+
+  const toggleProfileSharedExtension = (extId: string) => {
+    setDisabledSharedExtensions((prev) =>
+      prev.includes(extId) ? prev.filter((id) => id !== extId) : [...prev, extId]
+    );
   };
 
   return (
@@ -635,7 +784,7 @@ export default function ProfileEditor({
           className={`cm-tab ${activeTab === 'extensions' ? 'cm-tab-active' : ''}`}
           onClick={() => setActiveTab('extensions')}
         >
-          {t('Tiện ích mở rộng', 'Extensions')} ({extensions.length})
+          {t('Tiện ích mở rộng', 'Extensions')} ({activeSharedCount + extensions.length})
         </button>
       </div>
 
@@ -742,6 +891,11 @@ export default function ProfileEditor({
                 onChange={(e) => setScreenResolution(e.target.value)}
               >
                 <option value="">{t('Mặc định (Ngẫu nhiên)', 'Default (Random)')}</option>
+                {screenResolution && !SCREEN_RESOLUTION_PRESETS.includes(screenResolution) ? (
+                  <option value={screenResolution}>
+                    {screenResolution} ({t('Tùy chỉnh', 'Custom')})
+                  </option>
+                ) : null}
                 <option value="1920x1080">1920 × 1080 (FHD)</option>
                 <option value="1366x768">1366 × 768 (Laptop)</option>
                 <option value="1536x864">1536 × 864</option>
@@ -809,6 +963,15 @@ export default function ProfileEditor({
             </div>
           ) : null}
 
+          {engineChanged && extensions.length > 0 ? (
+            <div className="cm-banner cm-banner-warning" style={{ marginBottom: 12 }}>
+              {t(
+                `Lưu ý: Hồ sơ này đang có ${extensions.length} tiện ích mở rộng. Tiện ích của Firefox (Camoucat) và Chromium (Camouwolf) có thể không tương thích nhau — hãy kiểm tra lại tab Tiện ích mở rộng sau khi đổi engine.`,
+                `Note: This profile currently has ${extensions.length} extension(s). Firefox (Camoucat) and Chromium (Camouwolf) extensions may not be compatible — review the Extensions tab after switching engines.`
+              )}
+            </div>
+          ) : null}
+
           <Field label={t('Ghi chú:', 'Notes:')} htmlFor="profile-note">
             <textarea
               id="profile-note"
@@ -832,7 +995,11 @@ export default function ProfileEditor({
                 setProxyTestResult(null);
               }}
             >
-              <option value="default">{t('Dùng proxy mặc định hệ thống', 'Use system default proxy')}</option>
+              <option value="default">
+                {!isEdit && snapshot.settings.auto_assign_proxy
+                  ? t('Mặc định hệ thống (Tự động gán từ kho proxy)', 'System default (Auto-assign from proxy pool)')
+                  : t('Dùng proxy mặc định hệ thống', 'Use system default proxy')}
+              </option>
               <option value="direct">{t('Không dùng proxy (Trực tiếp)', 'No proxy (Direct)')}</option>
               <option value="specific">{t('Chọn proxy cụ thể từ kho', 'Select specific proxy from pool')}</option>
               <option value="auto">{t('Tự động gán proxy khả dụng', 'Auto-assign available proxy')}</option>
@@ -853,6 +1020,7 @@ export default function ProfileEditor({
                 {snapshot.proxies.map((px) => (
                   <option key={px.id} value={px.id}>
                     {px.name || px.id} ({maskServerString(px.server)})
+                    {px.enabled === false ? ` [${t('Đang tắt', 'Disabled')}]` : ''}
                   </option>
                 ))}
               </select>
@@ -983,19 +1151,11 @@ export default function ProfileEditor({
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && newStartupUrl.trim()) {
                     e.preventDefault();
-                    setStartupUrls((prev) => [...prev, newStartupUrl.trim()]);
-                    setNewStartupUrl('');
+                    handleAddStartupUrl();
                   }
                 }}
               />
-              <Button
-                variant="secondary"
-                onClick={() => {
-                  if (!newStartupUrl.trim()) return;
-                  setStartupUrls((prev) => [...prev, newStartupUrl.trim()]);
-                  setNewStartupUrl('');
-                }}
-              >
+              <Button variant="secondary" onClick={handleAddStartupUrl}>
                 {t('Thêm URL', 'Add URL')}
               </Button>
             </div>
@@ -1036,16 +1196,14 @@ export default function ProfileEditor({
                 value={newBmUrl}
                 onChange={(e) => setNewBmUrl(e.target.value)}
                 placeholder="https://..."
-              />
-              <Button
-                variant="secondary"
-                onClick={() => {
-                  if (!newBmTitle.trim() || !newBmUrl.trim()) return;
-                  setBookmarks((prev) => [...prev, { title: newBmTitle.trim(), url: newBmUrl.trim() }]);
-                  setNewBmTitle('');
-                  setNewBmUrl('');
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && newBmUrl.trim()) {
+                    e.preventDefault();
+                    handleAddBookmark();
+                  }
                 }}
-              >
+              />
+              <Button variant="secondary" onClick={handleAddBookmark}>
                 {t('Thêm Bookmark', 'Add Bookmark')}
               </Button>
             </div>
@@ -1055,23 +1213,86 @@ export default function ProfileEditor({
 
       {activeTab === 'extensions' ? (
         <div>
+          <Field
+            label={t(
+              `Tiện ích dùng chung cho ${engineLabel(engine)} (${activeSharedCount}/${matchingSharedExtensions.length}):`,
+              `Shared Extensions for ${engineLabel(engine)} (${activeSharedCount}/${matchingSharedExtensions.length}):`
+            )}
+            hint={t(
+              'Quản lý kho tiện ích dùng chung & đồng bộ dữ liệu (như Bitwarden) tại mục "Tiện ích" trên thanh điều hướng bên trái. Bỏ tick nếu muốn tắt tiện ích đó trên riêng hồ sơ này.',
+              'Manage shared extensions & data sync (e.g. Bitwarden) in the "Extensions" section on the left sidebar. Uncheck any item to disable it for this profile only.'
+            )}
+          >
+            <div className="cm-list-box" style={{ marginBottom: 14 }}>
+              {matchingSharedExtensions.length === 0 ? (
+                <div className="cm-list-item cm-muted-text">
+                  {t(
+                    `Chưa có tiện ích dùng chung nào cho ${engineLabel(engine)}.`,
+                    `No shared extensions installed for ${engineLabel(engine)} yet.`
+                  )}
+                </div>
+              ) : (
+                matchingSharedExtensions.map((ext) => {
+                  const excluded = disabledSharedExtensions.includes(ext.id);
+                  const active = ext.enabled && !excluded;
+                  return (
+                    <label
+                      key={ext.id}
+                      className="cm-list-item"
+                      style={{
+                        cursor: ext.enabled ? 'pointer' : 'not-allowed',
+                        opacity: ext.enabled ? 1 : 0.65,
+                        gap: 8,
+                      }}
+                    >
+                      <div className="cm-row" style={{ gap: 8, minWidth: 0, flex: 1 }}>
+                        <input
+                          type="checkbox"
+                          className="cm-checkbox"
+                          checked={active}
+                          disabled={!ext.enabled || busyExt || saving || loadingFull}
+                          onChange={() => toggleProfileSharedExtension(ext.id)}
+                        />
+                        <span className="cm-cell-truncate" style={{ fontWeight: 500 }} title={ext.name}>
+                          {ext.name}
+                        </span>
+                        {ext.version ? (
+                          <span className="cm-muted-text" style={{ fontSize: 11 }}>
+                            v{ext.version}
+                          </span>
+                        ) : null}
+                      </div>
+                      <span className={`cm-badge ${active ? 'cm-badge-running' : 'cm-badge-stopped'}`}>
+                        {!ext.enabled
+                          ? t('Tắt toàn cục', 'Globally off')
+                          : excluded
+                            ? t('Bỏ qua', 'Excluded')
+                            : t('Tự động nạp', 'Auto-load')}
+                      </span>
+                    </label>
+                  );
+                })
+              )}
+            </div>
+          </Field>
+
           <div className="cm-banner cm-banner-info" style={{ marginBottom: 12 }}>
             {isEdit
               ? t(
-                  'Các thay đổi thông tin profile sẽ được lưu tự động trước khi cài đặt thêm tiện ích mở rộng.',
-                  'Profile changes will be automatically saved before installing extensions.'
+                  'Các thay đổi thông tin profile sẽ được lưu tự động trước khi cài đặt thêm tiện ích mở rộng riêng.',
+                  'Profile changes will be automatically saved before installing profile-specific extensions.'
                 )
               : t(
-                  'Profile mới sẽ được lưu tự động trước khi thêm tiện ích mở rộng.',
-                  'New profile will be automatically saved before adding extensions.'
+                  'Profile mới sẽ được lưu tự động trước khi thêm tiện ích mở rộng riêng.',
+                  'New profile will be automatically saved before adding profile-specific extensions.'
                 )}
           </div>
 
           <div className="cm-field-hint" style={{ marginBottom: 10 }}>
             {engine === 'camouwolf'
               ? t(
-                  'Camouwolf (Chromium) hỗ trợ thư mục tiện ích đã giải nén (unpacked extension folder chứa manifest.json).',
-                  'Camouwolf (Chromium) supports unpacked extension folders (containing manifest.json).'
+                  'Camouwolf (Chromium) hỗ trợ tệp tiện ích (.zip / .crx) hoặc thư mục tiện ích đã giải nén (chứa manifest.json).',
+                  'Camouwolf (Chromium) supports extension packages (.zip / .crx) or unpacked extension folders (containing manifest.json).'
                 )
               : t(
                   'Camoucat (Firefox) hỗ trợ tệp tiện ích (.xpi / .zip) hoặc thư mục tiện ích đã giải nén.',
@@ -1079,10 +1300,10 @@ export default function ProfileEditor({
                 )}
           </div>
 
-          <Field label={t('Tiện ích mở rộng đã cài (Extensions / Addons):', 'Installed Extensions (Addons):')}>
+          <Field label={t('Tiện ích riêng của hồ sơ này (Profile-only Extensions):', 'Profile-only Extensions:')}>
             <div className="cm-list-box" style={{ marginBottom: 10 }}>
               {extensions.length === 0 ? (
-                <div className="cm-list-item cm-muted-text">{t('Chưa cài đặt tiện ích mở rộng nào.', 'No extensions installed.')}</div>
+                <div className="cm-list-item cm-muted-text">{t('Chưa cài đặt tiện ích riêng nào.', 'No profile-only extensions installed.')}</div>
               ) : (
                 extensions.map((ext) => (
                   <div key={ext} className="cm-list-item">
@@ -1106,7 +1327,7 @@ export default function ProfileEditor({
                 onClick={() => handleImportExtension(false)}
               >
                 {engine === 'camouwolf'
-                  ? t('Thêm file nén tiện ích (.zip)', 'Add extension archive (.zip)')
+                  ? t('Thêm tệp tiện ích (.zip / .crx)', 'Add extension package (.zip / .crx)')
                   : t('Thêm file tiện ích (.xpi / .zip)', 'Add extension archive (.xpi / .zip)')}
               </Button>
               <Button

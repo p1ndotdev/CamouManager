@@ -45,11 +45,11 @@ export default function Backups({
   const [deletingBackup, setDeletingBackup] = useState(false);
 
   // Scheduler settings state
-  const [intervalHours, setIntervalHours] = useState<number>(() =>
-    clampIntervalHours(snapshot.settings?.backup_interval_hours ?? 0)
+  const [intervalHoursInput, setIntervalHoursInput] = useState<string>(() =>
+    String(clampIntervalHours(snapshot.settings?.backup_interval_hours ?? 0))
   );
-  const [retentionCount, setRetentionCount] = useState<number>(() =>
-    clampRetentionCount(snapshot.settings?.backup_retention ?? 10)
+  const [retentionCountInput, setRetentionCountInput] = useState<string>(() =>
+    String(clampRetentionCount(snapshot.settings?.backup_retention ?? 10))
   );
   const [sessionPassword, setSessionPassword] = useState('');
   const [savingSchedule, setSavingSchedule] = useState(false);
@@ -59,10 +59,10 @@ export default function Backups({
   useEffect(() => {
     if (scheduleDirtyRef.current || !snapshot.settings) return;
     if (snapshot.settings.backup_interval_hours !== undefined) {
-      setIntervalHours(clampIntervalHours(snapshot.settings.backup_interval_hours));
+      setIntervalHoursInput(String(clampIntervalHours(snapshot.settings.backup_interval_hours)));
     }
     if (snapshot.settings.backup_retention !== undefined) {
-      setRetentionCount(clampRetentionCount(snapshot.settings.backup_retention));
+      setRetentionCountInput(String(clampRetentionCount(snapshot.settings.backup_retention)));
     }
   }, [snapshot.settings]);
 
@@ -122,10 +122,10 @@ export default function Backups({
   // Save schedule & session password
   const handleSaveSchedule = async () => {
     if (savingSchedule) return;
-    const clampedInterval = clampIntervalHours(intervalHours);
-    const clampedRetention = clampRetentionCount(retentionCount);
-    setIntervalHours(clampedInterval);
-    setRetentionCount(clampedRetention);
+    const clampedInterval = clampIntervalHours(parseInt(intervalHoursInput.trim(), 10));
+    const clampedRetention = clampRetentionCount(parseInt(retentionCountInput.trim(), 10));
+    setIntervalHoursInput(String(clampedInterval));
+    setRetentionCountInput(String(clampedRetention));
 
     if (
       clampedInterval > 0 &&
@@ -425,11 +425,14 @@ export default function Backups({
               className="cm-input"
               style={{ width: '76px' }}
               aria-label={t('Tự động sao lưu mỗi (giờ)', 'Auto-backup interval (hours)')}
-              value={intervalHours}
+              value={intervalHoursInput}
               onChange={(e) => {
                 scheduleDirtyRef.current = true;
-                setIntervalHours(clampIntervalHours(parseInt(e.target.value, 10)));
+                setIntervalHoursInput(e.target.value);
               }}
+              onBlur={() =>
+                setIntervalHoursInput(String(clampIntervalHours(parseInt(intervalHoursInput.trim(), 10))))
+              }
             />
             <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
               {t('giờ (0 = tắt)', 'hours (0 = off)')}
@@ -445,11 +448,14 @@ export default function Backups({
               className="cm-input"
               style={{ width: '70px' }}
               aria-label={t('Số bản sao lưu lưu giữ', 'Backup retention count')}
-              value={retentionCount}
+              value={retentionCountInput}
               onChange={(e) => {
                 scheduleDirtyRef.current = true;
-                setRetentionCount(clampRetentionCount(parseInt(e.target.value, 10)));
+                setRetentionCountInput(e.target.value);
               }}
+              onBlur={() =>
+                setRetentionCountInput(String(clampRetentionCount(parseInt(retentionCountInput.trim(), 10))))
+              }
             />
             <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
               {t('bản gần nhất', 'latest backups')}

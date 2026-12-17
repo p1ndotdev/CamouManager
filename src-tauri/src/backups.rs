@@ -144,6 +144,17 @@ const SKIP_BROWSER_DIRS: &[&str] = &[
     "component_crx_cache",
 ];
 
+pub(crate) fn is_browser_lock_file(name: &str) -> bool {
+    LOCK_FILES.iter().any(|lock| lock.eq_ignore_ascii_case(name))
+}
+
+pub(crate) fn is_skipped_browser_dir(rel_posix: &str, name: &str) -> bool {
+    if !rel_posix.contains('/') && SKIP_BROWSER_DIRS.contains(&name) {
+        return true;
+    }
+    is_skipped_nested_browser_dir(rel_posix, name)
+}
+
 fn is_skipped_nested_browser_dir(rel_posix: &str, name: &str) -> bool {
     if (name == "cache" || name == "temporary")
         && (rel_posix.starts_with("storage/default/") || rel_posix == "storage/temporary")
@@ -785,12 +796,9 @@ impl Backups {
             if file_type.is_dir() {
                 if skip_lock_files {
                     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                    if dir == root && SKIP_BROWSER_DIRS.contains(&name) {
-                        continue;
-                    }
                     if let Ok(rel) = path.strip_prefix(root) {
                         let rel_s = rel.to_string_lossy().replace('\\', "/");
-                        if is_skipped_nested_browser_dir(&rel_s, name) {
+                        if is_skipped_browser_dir(&rel_s, name) {
                             continue;
                         }
                     }
@@ -798,7 +806,7 @@ impl Backups {
                 Self::collect_files_recursive(root, &path, results, skip_lock_files)?;
             } else if file_type.is_file() {
                 if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                    if skip_lock_files && LOCK_FILES.contains(&name) {
+                    if skip_lock_files && is_browser_lock_file(name) {
                         continue;
                     }
                 }
@@ -1657,8 +1665,12 @@ impl Backups {
         let installed_versions: HashSet<String> = self
             .store
             .list("versions")?
-            .iter()
-            .map(|v| string(v, "id").to_string())
+            .into_iter()
+            .filter(|v| {
+                let p = string(v, "path");
+                !p.is_empty() && Path::new(p).is_file()
+            })
+            .map(|v| string(&v, "id").to_string())
             .collect();
 
         let mut missing_versions = Vec::new();

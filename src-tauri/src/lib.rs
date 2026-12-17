@@ -3,6 +3,7 @@ mod ip_sync;
 pub mod backend;
 pub mod backups;
 pub mod engine;
+pub mod extensions;
 pub mod files;
 pub mod fingerprints;
 pub mod fpgen;

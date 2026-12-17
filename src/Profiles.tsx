@@ -25,7 +25,7 @@ export interface ProfilesProps {
   runningCount: number;
   onRefresh: () => Promise<void>;
   onMessage: (message: string, level?: MessageLevel) => void;
-  onNavigate?: (section: 'profiles' | 'proxies' | 'backups' | 'settings') => void;
+  onNavigate?: (section: 'profiles' | 'proxies' | 'extensions' | 'backups' | 'settings') => void;
 }
 
 type SortMode = 'name_asc' | 'name_desc' | 'newest' | 'oldest';
@@ -105,6 +105,7 @@ export default function Profiles({
   // Selection state preserved across filter/status updates
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [busyAction, setBusyAction] = useState(false);
+  const busyActionRef = useRef(false);
   const [editingCell, setEditingCell] = useState<{ id: string; field: 'note' } | null>(null);
   const [tagPopover, setTagPopover] = useState<{ profileId: string; x: number; y: number } | null>(null);
   const [tagPopoverText, setTagPopoverText] = useState('');
@@ -408,11 +409,12 @@ export default function Profiles({
 
   const launchProfiles = useCallback(
     async (ids: string[], headless = false) => {
-      if (ids.length === 0) return;
+      if (ids.length === 0 || busyActionRef.current) return;
+      busyActionRef.current = true;
       setBusyAction(true);
       try {
         const res = await request<BatchResult>('profile.launch', { ids, headless });
-        handleBatchErrors(t('Khởi chạy profile', 'Launch profile'), res);
+        handleBatchErrors(t('Khởi chạy hồ sơ', 'Launch profile'), res);
         await onRefresh();
       } catch (err) {
         onMessage(
@@ -424,6 +426,7 @@ export default function Profiles({
         );
         await onRefresh();
       } finally {
+        busyActionRef.current = false;
         setBusyAction(false);
       }
     },
@@ -432,22 +435,24 @@ export default function Profiles({
 
   const stopProfiles = useCallback(
     async (ids: string[]) => {
-      if (ids.length === 0) return;
+      if (ids.length === 0 || busyActionRef.current) return;
+      busyActionRef.current = true;
       setBusyAction(true);
       try {
         const res = await request<BatchResult>('profile.stop', { ids });
-        handleBatchErrors(t('Dừng profile', 'Stop profile'), res);
+        handleBatchErrors(t('Dừng hồ sơ', 'Stop profile'), res);
         await onRefresh();
       } catch (err) {
         onMessage(
           t(
-            `Lỗi dừng profile: ${err instanceof Error ? err.message : String(err)}`,
+            `Lỗi dừng hồ sơ: ${err instanceof Error ? err.message : String(err)}`,
             `Stop error: ${err instanceof Error ? err.message : String(err)}`
           ),
           'error'
         );
         await onRefresh();
       } finally {
+        busyActionRef.current = false;
         setBusyAction(false);
       }
     },
@@ -478,9 +483,22 @@ export default function Profiles({
     });
   }, [isAllSelected, filteredProfiles]);
 
-  const openEditModal = useCallback((p: Profile) => {
-    setEditorState({ open: true, profile: p });
-  }, []);
+  const openEditModal = useCallback(
+    (p: Profile) => {
+      if (isActiveState(p.state)) {
+        onMessage(
+          t(
+            `Hồ sơ "${p.name}" đang chạy. Vui lòng dừng hồ sơ trước khi chỉnh sửa.`,
+            `Profile "${p.name}" is currently running. Stop it before editing.`
+          ),
+          'warning'
+        );
+        return;
+      }
+      setEditorState({ open: true, profile: p });
+    },
+    [onMessage, t]
+  );
 
   const openCloneModal = useCallback((p: Profile) => {
     setCloneTarget(p);
@@ -635,6 +653,9 @@ export default function Profiles({
           return (
             <span
               className="cm-cell-truncate cm-muted-text"
+              role="button"
+              tabIndex={locked ? -1 : 0}
+              aria-disabled={locked}
               title={locked ? text : t('Bấm để chọn hoặc tạo thẻ', 'Click to pick or add tags')}
               style={{ cursor: locked ? 'default' : 'pointer', width: '100%' }}
               onClick={(e) => {
@@ -647,6 +668,20 @@ export default function Profiles({
                   y: Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 260)),
                 });
                 setTagPopoverText((row.tags || []).join(', '));
+              }}
+              onKeyDown={(e) => {
+                if (locked) return;
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                  setTagPopover({
+                    profileId: row.id,
+                    x: Math.max(8, Math.min(rect.left, window.innerWidth - 290)),
+                    y: Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 260)),
+                  });
+                  setTagPopoverText((row.tags || []).join(', '));
+                }
               }}
             >
               {text}
@@ -675,12 +710,23 @@ export default function Profiles({
           return (
             <span
               className="cm-cell-truncate cm-muted-text"
+              role="button"
+              tabIndex={locked ? -1 : 0}
+              aria-disabled={locked}
               title={locked ? text : t('Bấm để sửa ghi chú', 'Click to edit note')}
               style={{ cursor: locked ? 'default' : 'pointer', width: '100%' }}
               onClick={(e) => {
                 if (locked) return;
                 e.stopPropagation();
                 setEditingCell({ id: row.id, field: 'note' });
+              }}
+              onKeyDown={(e) => {
+                if (locked) return;
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setEditingCell({ id: row.id, field: 'note' });
+                }
               }}
             >
               {text}
@@ -705,6 +751,7 @@ export default function Profiles({
             {snapshot.proxies.map((px) => (
               <option key={px.id} value={px.id}>
                 {px.name || maskServerString(px.server) || px.id}
+                {px.enabled === false ? ` [${t('Đang tắt', 'Disabled')}]` : ''}
               </option>
             ))}
           </select>
@@ -715,11 +762,27 @@ export default function Profiles({
         header: 'EXT',
         width: 56,
         align: 'center',
-        render: (row) => (
-          <span className="cm-muted-text">
-            {row.extensions && row.extensions.length > 0 ? String(row.extensions.length) : '-'}
-          </span>
-        ),
+        render: (row) => {
+          const eng = row.engine === 'camouwolf' ? 'camouwolf' : 'camoucat';
+          const excluded = new Set(row.disabled_shared_extensions || []);
+          const sharedCount = (snapshot.shared_extensions || []).filter(
+            (e) => e.engine === eng && e.enabled && !excluded.has(e.id)
+          ).length;
+          const localCount = row.extensions?.length || 0;
+          const total = sharedCount + localCount;
+          const title =
+            total > 0
+              ? t(
+                  `${sharedCount} dùng chung, ${localCount} riêng`,
+                  `${sharedCount} shared, ${localCount} profile-only`
+                )
+              : undefined;
+          return (
+            <span className="cm-muted-text" title={title}>
+              {total > 0 ? String(total) : '-'}
+            </span>
+          );
+        },
       },
       {
         key: 'status',
@@ -764,11 +827,11 @@ export default function Profiles({
                   {row.state === 'starting' ? t('Đang mở...', 'Starting...') : t('Đang dừng...', 'Stopping...')}
                 </Button>
               ) : isRunning ? (
-                <Button variant="danger" size="sm" onClick={() => stopProfiles([row.id])}>
+                <Button variant="danger" size="sm" disabled={busyAction} onClick={() => stopProfiles([row.id])}>
                   {t('Dừng', 'Stop')}
                 </Button>
               ) : (
-                <Button variant="primary" size="sm" onClick={() => launchProfiles([row.id], false)}>
+                <Button variant="primary" size="sm" disabled={busyAction} onClick={() => launchProfiles([row.id], false)}>
                   {t('Chạy', 'Launch')}
                 </Button>
               )}
@@ -792,7 +855,7 @@ export default function Profiles({
         },
       },
     ],
-    [sortMode, toggleRowSelection, stopProfiles, launchProfiles, editingCell, snapshot.proxies, quickAssignProxy, commitInlineEdit, t]
+    [sortMode, toggleRowSelection, stopProfiles, launchProfiles, busyAction, editingCell, snapshot.proxies, snapshot.shared_extensions, quickAssignProxy, commitInlineEdit, t]
   );
 
   const activeMenuProfile = rowMenu ? profileMap.get(rowMenu.profileId) || null : null;
@@ -1485,20 +1548,21 @@ export default function Profiles({
               <button
                 type="button"
                 className="cm-menu-item cm-menu-item-danger"
+                disabled={busyAction}
                 onClick={() => {
                   const id = activeMenuProfile.id;
                   setRowMenu(null);
                   stopProfiles([id]);
                 }}
               >
-                {t('Dừng profile', 'Stop profile')}
+                {t('Dừng hồ sơ', 'Stop profile')}
               </button>
             ) : (
               <>
                 <button
                   type="button"
                   className="cm-menu-item"
-                  disabled={isTransitionState(activeMenuProfile.state)}
+                  disabled={busyAction || isTransitionState(activeMenuProfile.state)}
                   onClick={() => {
                     const id = activeMenuProfile.id;
                     setRowMenu(null);
@@ -1510,7 +1574,7 @@ export default function Profiles({
                 <button
                   type="button"
                   className="cm-menu-item"
-                  disabled={isTransitionState(activeMenuProfile.state)}
+                  disabled={busyAction || isTransitionState(activeMenuProfile.state)}
                   onClick={() => {
                     const id = activeMenuProfile.id;
                     setRowMenu(null);
@@ -1527,7 +1591,7 @@ export default function Profiles({
             <button
               type="button"
               className="cm-menu-item"
-              disabled={isTransitionState(activeMenuProfile.state)}
+              disabled={isActiveState(activeMenuProfile.state)}
               onClick={() => {
                 const p = activeMenuProfile;
                 setRowMenu(null);
@@ -1546,7 +1610,7 @@ export default function Profiles({
                 openCloneModal(p);
               }}
             >
-              {t('Nhân bản profile...', 'Duplicate profile...')}
+              {t('Nhân bản hồ sơ...', 'Duplicate profile...')}
             </button>
             <button
               type="button"
@@ -1566,26 +1630,26 @@ export default function Profiles({
             <button
               type="button"
               className="cm-menu-item"
-              disabled={isTransitionState(activeMenuProfile.state)}
+              disabled={isActiveState(activeMenuProfile.state)}
               onClick={() => {
                 const id = activeMenuProfile.id;
                 setRowMenu(null);
                 openBackupModal([id]);
               }}
             >
-              {t('Sao lưu profile này...', 'Back up this profile...')}
+              {t('Sao lưu hồ sơ này...', 'Back up this profile...')}
             </button>
             <button
               type="button"
               className="cm-menu-item cm-menu-item-danger"
-              disabled={isTransitionState(activeMenuProfile.state)}
+              disabled={isActiveState(activeMenuProfile.state)}
               onClick={() => {
                 const id = activeMenuProfile.id;
                 setRowMenu(null);
                 setDeleteIds([id]);
               }}
             >
-              {t('Xóa profile...', 'Delete profile...')}
+              {t('Xóa hồ sơ...', 'Delete profile...')}
             </button>
           </div>
         </>
@@ -1654,21 +1718,39 @@ export default function Profiles({
                 </span>
               </label>
 
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, cursor: 'pointer' }}>
+              <label
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 4,
+                  cursor: isActiveState(profileMap.get(cloneTarget.id)?.state || cloneTarget.state)
+                    ? 'not-allowed'
+                    : 'pointer',
+                  opacity: isActiveState(profileMap.get(cloneTarget.id)?.state || cloneTarget.state)
+                    ? 0.6
+                    : 1,
+                }}
+              >
                 <span className="cm-row">
                   <input
                     type="radio"
                     name="clone-mode"
                     checked={cloneFull}
+                    disabled={isActiveState(profileMap.get(cloneTarget.id)?.state || cloneTarget.state)}
                     onChange={() => setCloneFull(true)}
                   />
                   <strong>{t('Sao chép toàn bộ dữ liệu & phiên', 'Full copy of data & session')}</strong>
                 </span>
                 <span className="cm-muted-text" style={{ marginLeft: 22 }}>
-                  {t(
-                    'Giữ nguyên fingerprint và sao chép toàn bộ cookie, phiên duyệt web, tiện ích mở rộng. Yêu cầu profile gốc phải đang đóng hoàn toàn.',
-                    'Keeps identical fingerprint and copies all cookies, browsing sessions, and extensions. Requires the original profile to be completely closed.'
-                  )}
+                  {isActiveState(profileMap.get(cloneTarget.id)?.state || cloneTarget.state)
+                    ? t(
+                        'Hồ sơ gốc đang chạy. Hãy đóng hồ sơ gốc trước nếu muốn sao chép toàn bộ dữ liệu & phiên.',
+                        'The source profile is currently running. Stop it first to perform a full copy of data & session.'
+                      )
+                    : t(
+                        'Giữ nguyên fingerprint và sao chép toàn bộ cookie, phiên duyệt web, tiện ích mở rộng. Yêu cầu hồ sơ gốc phải đang đóng hoàn toàn.',
+                        'Keeps identical fingerprint and copies all cookies, browsing sessions, and extensions. Requires the original profile to be completely closed.'
+                      )}
                 </span>
               </label>
             </div>
@@ -1692,7 +1774,16 @@ export default function Profiles({
             <div style={{ display: 'flex', width: '100%', justifyContent: 'space-between', alignItems: 'center' }}>
               <Button
                 variant="danger"
-                disabled={fpLoading || fpRegenerating}
+                disabled={
+                  fpLoading ||
+                  fpRegenerating ||
+                  isActiveState(profileMap.get(fpTarget.id)?.state || fpTarget.state)
+                }
+                title={
+                  isActiveState(profileMap.get(fpTarget.id)?.state || fpTarget.state)
+                    ? t('Đóng hồ sơ trước khi tái tạo fingerprint', 'Stop the profile before regenerating its fingerprint')
+                    : undefined
+                }
                 onClick={() => setFpConfirmRegen(true)}
               >
                 {fpRegenerating ? t('Đang tái tạo...', 'Regenerating...') : t('Tái tạo Fingerprint mới', 'Regenerate new Fingerprint')}
@@ -1833,6 +1924,7 @@ export default function Profiles({
               {snapshot.proxies.map((px) => (
                 <option key={px.id} value={px.id}>
                   {px.name || px.id} ({maskServerString(px.server)})
+                  {px.enabled === false ? ` [${t('Đang tắt', 'Disabled')}]` : ''}
                 </option>
               ))}
             </select>
